@@ -30,8 +30,9 @@ describe("server-rendered mutation forms", () => {
       clientsBaseUrl: mock.url, plexTvBaseUrl: mock.url, plexBaseUrl: mock.url, fetcher: fetch,
     });
     const start = await app.inject({ method: "GET", url: "/auth/start" });
+    const pendingCookie = start.headers["set-cookie"]!.split(";")[0]!;
     const state = /const state="([^"]+)"/.exec(start.body)![1]!;
-    const signIn = await app.inject({ method: "POST", url: `/auth/poll/${state}`, headers: { "x-csrf-token": state } });
+    const signIn = await app.inject({ method: "POST", url: `/auth/poll/${state}`, headers: { "x-csrf-token": state, cookie: pendingCookie } });
     const cookie = signIn.headers["set-cookie"]!.split(";")[0]!;
     const page = await app.inject({ method: "GET", url: "/", headers: { cookie } });
     const csrf = /const csrf="([^"]+)"/.exec(page.body)![1]!;
@@ -71,8 +72,9 @@ describe("unauthenticated visitors", () => {
     expect(anon.statusCode).toBe(302);
     expect(anon.headers.location).toBe("/auth/start");
     const start = await app.inject({ method: "GET", url: "/auth/start" });
+    const pendingCookie = start.headers["set-cookie"]!.split(";")[0]!;
     const state = /const state="([^"]+)"/.exec(start.body)![1]!;
-    const signIn = await app.inject({ method: "POST", url: `/auth/poll/${state}`, headers: { "x-csrf-token": state } });
+    const signIn = await app.inject({ method: "POST", url: `/auth/poll/${state}`, headers: { "x-csrf-token": state, cookie: pendingCookie } });
     const cookie = signIn.headers["set-cookie"]!.split(";")[0]!;
     const authed = await app.inject({ method: "GET", url: "/", headers: { cookie } });
     expect(authed.statusCode).toBe(200);

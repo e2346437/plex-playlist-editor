@@ -42,8 +42,9 @@ async function fixture(playlistsXml?: string) {
 }
 async function session(app: ReturnType<typeof buildApp>, profileId: string): Promise<{ cookie: string; csrf: string }> {
   const started = await app.inject({ method: "GET", url: "/auth/start" });
+  const pendingCookie = started.headers["set-cookie"]!.split(";")[0]!;
   const state = /const state="([^"]+)"/.exec(started.body)![1]!;
-  const login = await app.inject({ method: "POST", url: `/auth/poll/${state}`, headers: { "x-csrf-token": state } });
+  const login = await app.inject({ method: "POST", url: `/auth/poll/${state}`, headers: { "x-csrf-token": state, cookie: pendingCookie } });
   const accountCookie = login.headers["set-cookie"]!.split(";")[0]!;
   const accountPage = await app.inject({ method: "GET", url: "/", headers: { cookie: accountCookie } });
   const accountCsrf = /const csrf="([^"]+)"/.exec(accountPage.body)![1]!;

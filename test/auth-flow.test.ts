@@ -27,9 +27,10 @@ describe("normal Plex PIN sign-in", () => {
     const start = await app.inject({ method: "GET", url: "/auth/start" });
     expect(start.statusCode).toBe(200);
     expect(start.body).toContain("https://app.plex.tv/auth#?clientID=plex-playlist-editor-v1&amp;code=SYNTHETIC-CODE");
+    const cookie = start.headers["set-cookie"]!.split(";")[0]!;
     const state = /const state="([^"]+)"/.exec(start.body)?.[1];
     expect(state).toBeTruthy();
-    const poll = await app.inject({ method: "POST", url: `/auth/poll/${state}`, headers: { "x-csrf-token": state! } });
+    const poll = await app.inject({ method: "POST", url: `/auth/poll/${state}`, headers: { "x-csrf-token": state!, cookie } });
     expect(poll.statusCode).toBe(200);
     expect(poll.headers["set-cookie"]).toContain("HttpOnly; Secure; SameSite=Lax");
     const pollRequest = calls.find((call) => call.url.pathname === "/api/v2/pins/718")!;
@@ -58,9 +59,10 @@ describe("rate-limited Plex PIN polling", () => {
     const app = buildApp({ dataDir: tempDir(), appSecret: "synthetic-secret-longer-than-32-characters", clientsBaseUrl: mock.url, plexTvBaseUrl: mock.url, fetcher: fetch });
     const start = await app.inject({ method: "GET", url: "/auth/start" });
     expect(start.statusCode).toBe(200);
+    const cookie = start.headers["set-cookie"]!.split(";")[0]!;
     const state = /const state="([^"]+)"/.exec(start.body)?.[1];
     expect(state).toBeTruthy();
-    const poll = await app.inject({ method: "POST", url: `/auth/poll/${state}`, headers: { "x-csrf-token": state! } });
+    const poll = await app.inject({ method: "POST", url: `/auth/poll/${state}`, headers: { "x-csrf-token": state!, cookie } });
     expect(poll.statusCode).toBe(429);
     expect(poll.json()).toEqual({ error: "Plex is rate limiting sign-in. Wait a minute, then reload." });
     expect(poll.body).not.toContain("SYNTHETIC-CODE-429");

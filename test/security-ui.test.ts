@@ -38,8 +38,9 @@ async function fakePlex(overrides: { status?: number; logStream?: Writable; ttl?
 
 async function loginCookie(app: ReturnType<typeof buildApp>): Promise<string> {
   const started = await app.inject({ method: "GET", url: "/auth/start" });
+  const cookie = started.headers["set-cookie"]!.split(";")[0]!;
   const state = /const state="([^"]+)"/.exec(started.body)![1]!;
-  const signedIn = await app.inject({ method: "POST", url: `/auth/poll/${state}`, headers: { "x-csrf-token": state } });
+  const signedIn = await app.inject({ method: "POST", url: `/auth/poll/${state}`, headers: { "x-csrf-token": state, cookie } });
   return signedIn.headers["set-cookie"]!.split(";")[0]!;
 }
 async function login(app: ReturnType<typeof buildApp>): Promise<{ cookie: string; csrf: string }> {

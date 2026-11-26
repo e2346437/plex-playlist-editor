@@ -13,8 +13,9 @@ function temp(): string { const dir = mkdtempSync(join(tmpdir(), "plex-profile-t
 
 async function accountSession(app: ReturnType<typeof buildApp>): Promise<{ cookie: string; csrf: string }> {
   const started = await app.inject({ method: "GET", url: "/auth/start" });
+  const pendingCookie = started.headers["set-cookie"]!.split(";")[0]!;
   const state = /const state="([^"]+)"/.exec(started.body)![1]!;
-  const signedIn = await app.inject({ method: "POST", url: `/auth/poll/${state}`, headers: { "x-csrf-token": state } });
+  const signedIn = await app.inject({ method: "POST", url: `/auth/poll/${state}`, headers: { "x-csrf-token": state, cookie: pendingCookie } });
   const cookie = signedIn.headers["set-cookie"]!.split(";")[0]!;
   const home = await app.inject({ method: "GET", url: "/", headers: { cookie } });
   const csrf = /const csrf="([^"]+)"/.exec(home.body)![1]!;

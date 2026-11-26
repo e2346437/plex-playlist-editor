@@ -10,7 +10,7 @@ const CLIENT = "plex-playlist-editor-v1";
 const MAX_AGE = 7 * 24 * 60 * 60 * 1000;
 type Session = { id: string; profileId: string; token: string; csrf: string; expires: number };
 type UserProfile = { id: string; title: string; hasPin: boolean };
-type PendingPin = { pinId: number; code: string; createdAt: number };
+type PendingPin = { state: string; pinId: number; code: string; expires: number };
 
 function keyFromSecret(secret: string): Buffer {
   if (secret.length < 32) throw new Error("APP_SECRET must be at least 32 characters");
@@ -35,6 +35,7 @@ class Store {
   constructor(path: string, private secret: string) {
     this.db = new DatabaseSync(path);
     this.db.exec("CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY, profile TEXT NOT NULL, token TEXT NOT NULL, csrf TEXT NOT NULL, expires INTEGER NOT NULL)");
+    this.db.exec("CREATE TABLE IF NOT EXISTS pending_pins(browser_id TEXT PRIMARY KEY, state TEXT NOT NULL, pin_id INTEGER NOT NULL, code TEXT NOT NULL, expires INTEGER NOT NULL)");
   }
   save(id: string, profile: string, token: string, csrf: string, expires: number): void {
     this.db.prepare("INSERT OR REPLACE INTO sessions VALUES(?,?,?,?,?)").run(id, profile, encryptToken(token, this.secret), csrf, expires);
@@ -42,6 +43,18 @@ class Store {
   get(id: string): Session | undefined {
     const row = this.db.prepare("SELECT * FROM sessions WHERE id=? AND expires>?").get(id, Date.now()) as { id: string; profile: string; token: string; csrf: string; expires: number } | undefined;
     return row ? { id: row.id, profileId: row.profile, token: decryptToken(row.token, this.secret), csrf: row.csrf, expires: row.expires } : undefined;
+  }
+  savePendingPin(browserId: string, state: string, pinId: number, code: string, expires: number): void {
+    this.db.prepare("INSERT OR REPLACE INTO pending_pins VALUES(?,?,?,?,?)").run(browserId, state, pinId, encryptToken(code, this.secret), expires);
+  }
+  getPendingPin(browserId: string): PendingPin | undefined {
+    const row = this.db.prepare("SELECT * FROM pending_pins WHERE browser_id=?").get(browserId) as { state: string; pin_id: number; code: string; expires: number } | undefined;
+    if (!row) return undefined;
+    if (row.expires <= Date.now()) { this.db.prepare("DELETE FROM pending_pins WHERE browser_id=?").run(browserId); return undefined; }
+    return { state: row.state, pinId: row.pin_id, code: decryptToken(row.code, this.secret), expires: row.expires };
+  }
+  clearPendingPin(browserId: string): void {
+    this.db.prepare("DELETE FROM pending_pins WHERE browser_id=?").run(browserId);
   }
   close(): void { this.db.close(); }
 }
@@ -84,6 +97,22 @@ function escapeHtml(value: string): string {
   return value.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
 }
 
+function pinExpiry(data: { expiresIn?: unknown; expiresAt?: unknown; expires_at?: unknown }, now: number): number {
+  if (typeof data.expiresIn === "number" && data.expiresIn > 0) return now + data.expiresIn * 1000;
+  for (const raw of [data.expiresAt, data.expires_at]) {
+    if (typeof raw === "number" && raw > 0) return raw < 1e11 ? raw * 1000 : raw;
+    if (typeof raw === "string") {
+      const parsed = Date.parse(raw);
+      if (!Number.isNaN(parsed) && parsed > now) return parsed;
+    }
+  }
+  return now + 10 * 60_000;
+}
+function signInPage(state: string, code: string): string {
+  const url = `https://app.plex.tv/auth#?clientID=${CLIENT}&code=${encodeURIComponent(code)}`;
+  return `<!doctype html><meta charset="utf-8"><title>Sign in</title><a href="${escapeHtml(url)}" rel="noreferrer">Continue with Plex</a><p>Waiting for Plex authorization…</p><script>const state=${JSON.stringify(state)};let delay=3000;async function poll(){const r=await fetch('/auth/poll/'+encodeURIComponent(state),{method:'POST',headers:{'x-csrf-token':state}});if(r.ok){location.href='/';return}if(r.status===429){document.querySelector('p').textContent='Plex is rate limiting sign-in. Wait a minute, then reload this page.';return}if(r.status===202){setTimeout(poll,3000);return}delay=Math.min(delay*2,30000);document.querySelector('p').textContent=(await r.json()).error;setTimeout(poll,delay)}poll()</script>`;
+}
+
 export type AppOptions = {
   plexBaseUrl?: string;
   plexTvBaseUrl?: string;
@@ -106,7 +135,6 @@ export function buildApp(options: AppOptions = {}): FastifyInstance {
   const clients = (options.clientsBaseUrl ?? "https://clients.plex.tv").replace(/\/$/, "");
   const fetcher = options.fetcher ?? fetch;
   const ttl = options.sessionTtlMs ?? MAX_AGE;
-  const pending = new Map<string, PendingPin>();
   const pair = generateKeyPairSync("ed25519");
   const publicJwk = pair.publicKey.export({ format: "jwk" });
   const privateJwk = pair.privateKey.export({ format: "jwk" });
@@ -176,25 +204,34 @@ export function buildApp(options: AppOptions = {}): FastifyInstance {
     return session;
   }
 
-  app.get("/auth/start", async (_req, reply) => {
+  app.get("/auth/start", async (req, reply) => {
+    const browserId = cookieValue(req) ?? randomUUID();
     try {
+      const existing = store.getPendingPin(browserId);
+      if (existing) return reply.type("text/html").send(signInPage(existing.state, existing.code));
       const response = await plexCall(`${clients}/api/v2/pins?strong=true`, {
         method: "POST",
         headers: { "X-Plex-Client-Identifier": CLIENT, "Content-Type": "application/json", Accept: "application/json" },
         body: JSON.stringify({ strong: true, publicKey: publicJwk }),
       });
-      const data = responseJson<{ id?: number; code?: string }>(await bodyOrError(response));
+      const data = responseJson<{ id?: number; code?: string; expiresIn?: number; expiresAt?: string | number; expires_at?: string | number }>(await bodyOrError(response));
       if (!data.id || !data.code) return reply.code(502).send({ error: "Plex did not create a sign-in PIN" });
+      const expires = pinExpiry(data, Date.now());
       const state = randomBytes(24).toString("base64url");
-      pending.set(state, { pinId: data.id, code: data.code, createdAt: Date.now() });
-      const url = `https://app.plex.tv/auth#?clientID=${CLIENT}&code=${encodeURIComponent(data.code)}`;
-      return reply.type("text/html").send(`<!doctype html><meta charset="utf-8"><title>Sign in</title><a href="${escapeHtml(url)}" rel="noreferrer">Continue with Plex</a><p>Waiting for Plex authorization…</p><script>const state=${JSON.stringify(state)};let delay=3000;async function poll(){const r=await fetch('/auth/poll/'+encodeURIComponent(state),{method:'POST',headers:{'x-csrf-token':state}});if(r.ok){location.href='/';return}if(r.status===429){document.querySelector('p').textContent='Plex is rate limiting sign-in. Wait a minute, then reload this page.';return}if(r.status===202){setTimeout(poll,3000);return}delay=Math.min(delay*2,30000);document.querySelector('p').textContent=(await r.json()).error;setTimeout(poll,delay)}poll()</script>`);
-    } catch (error) { return sendPlexError(reply, error); }
+      store.savePendingPin(browserId, state, data.id, data.code, expires);
+      reply.header("set-cookie", `${COOKIE}=${browserId}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=${Math.max(0, Math.floor((expires - Date.now()) / 1000))}`);
+      return reply.type("text/html").send(signInPage(state, data.code));
+    } catch (error) {
+      if (error instanceof PlexHttpError && error.status === 429) return reply.code(429).send({ error: "Plex is rate limiting sign-in. Wait a minute, then reload." });
+      return sendPlexError(reply, error);
+    }
   });
   app.post<{ Params: { state: string } }>("/auth/poll/:state", async (req, reply) => {
     if (req.headers["x-csrf-token"] !== req.params.state) return reply.code(403).send({ error: "Invalid CSRF token" });
-    const auth = pending.get(req.params.state);
-    if (!auth || Date.now() - auth.createdAt > 10 * 60_000) { pending.delete(req.params.state); return reply.code(400).send({ error: "Sign-in expired; start again." }); }
+    const browserId = cookieValue(req);
+    if (!browserId) return reply.code(400).send({ error: "Sign-in expired; start again." });
+    const auth = store.getPendingPin(browserId);
+    if (!auth || auth.state !== req.params.state) { store.clearPendingPin(browserId); return reply.code(400).send({ error: "Sign-in expired; start again." }); }
     try {
       const deviceJWT = makeDeviceJwt();
       const response = await plexCall(`${clients}/api/v2/pins/${encodeURIComponent(String(auth.pinId))}?deviceJWT=${encodeURIComponent(deviceJWT)}`, {
@@ -207,7 +244,7 @@ export function buildApp(options: AppOptions = {}): FastifyInstance {
       });
       const user = responseJson<{ id?: string | number }>(await bodyOrError(userResponse));
       if (!user.id) return reply.code(502).send({ error: "Plex did not identify the signed-in account" });
-      pending.delete(req.params.state);
+      store.clearPendingPin(browserId);
       await establish(reply, String(user.id), data.authToken);
       return reply.send({ status: "signed-in" });
     } catch (error) {

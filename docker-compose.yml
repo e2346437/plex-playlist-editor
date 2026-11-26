@@ -1,0 +1,13 @@
+services:
+  plex-playlist-editor:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "${PORT:-3000}:3000"
+    environment:
+      APP_SECRET: "${APP_SECRET:?Set APP_SECRET}"
+      PLEX_SERVER_URL: "${PLEX_SERVER_URL:?Set PLEX_SERVER_URL}"
+      PORT: "3000"
+      DATA_DIR: /data
+    volumes:
+      - ./data:/data

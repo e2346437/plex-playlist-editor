@@ -9,7 +9,7 @@ const dirs: string[] = [];
 const mocks: MockPlexServer[] = [];
 afterEach(async () => { for (const mock of mocks.splice(0)) await mock.close(); for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
 
-async function fixture() {
+async function fixture(playlistsXml?: string) {
   const dir = mkdtempSync(join(tmpdir(), "plex-ops-test-")); dirs.push(dir);
   const writes: Array<{ method: string; path: string; search: string; token: string }> = [];
   const mock = await MockPlexServer.start(async (input, init) => {
@@ -23,7 +23,7 @@ async function fixture() {
       const id = url.pathname.includes("profile-a") ? "profile-a" : "profile-b";
       return new Response(`<user authenticationToken="token-${id}"/>`, { status: 201 });
     }
-    if (url.pathname === "/playlists" && method === "GET") return new Response('<MediaContainer><Playlist ratingKey="playlist-a" title="A list" userId="profile-a"/><Playlist ratingKey="playlist-b" title="B list" userId="profile-b"/></MediaContainer>');
+    if (url.pathname === "/playlists" && method === "GET") return new Response(playlistsXml ?? '<MediaContainer><Playlist ratingKey="playlist-a" title="A list" userId="profile-a"/><Playlist ratingKey="playlist-b" title="B list" userId="profile-b"/></MediaContainer>');
     if (url.pathname === "/playlists" && method === "POST") {
       writes.push({ method, path: url.pathname, search: url.search, token });
       return new Response('<MediaContainer><Playlist ratingKey="new-list" title="New list" userId="profile-a"/></MediaContainer>');
@@ -76,6 +76,17 @@ describe("PMS playlist endpoints with server-side ownership checks", () => {
     const writeCount = writes.length;
     const denied = await app.inject({ method: "POST", url: "/playlists/playlist-a/tracks", headers: { cookie: b.cookie, "x-csrf-token": b.csrf, "content-type": "application/json" }, payload: { trackUri: "library://synthetic/track/2" } });
     expect(denied.statusCode).toBe(404);
+    expect(writes).toHaveLength(writeCount);
+    await app.close();
+  });
+  it("excludes a playlist with no userId attribute and rejects writes to it", async () => {
+    const { app, writes } = await fixture('<MediaContainer><Playlist ratingKey="playlist-a" title="A list" userId="profile-a"/><Playlist ratingKey="orphan" title="Orphan list"/></MediaContainer>');
+    const a = await session(app, "profile-a");
+    const list = await app.inject({ method: "GET", url: "/playlists", headers: { cookie: a.cookie } });
+    expect(list.json()).toEqual([{ id: "playlist-a", title: "A list", ownerId: "profile-a" }]);
+    const writeCount = writes.length;
+    const write = await app.inject({ method: "POST", url: "/playlists/orphan/tracks", headers: { cookie: a.cookie, "x-csrf-token": a.csrf, "content-type": "application/json" }, payload: { trackUri: "library://synthetic/track/1" } });
+    expect(write.statusCode).toBe(404);
     expect(writes).toHaveLength(writeCount);
     await app.close();
   });

@@ -72,14 +72,14 @@ function profileList(xml: string): UserProfile[] {
       return [{ id, title, hasPin: ["1", "true"].includes((attribute(attrs, "hasPassword") ?? attribute(attrs, "hasPin") ?? "0").toLowerCase()) }];
     });
 }
-function playlistList(xml: string, ownerId: string): PlaylistRecord[] {
+function playlistList(xml: string): PlaylistRecord[] {
   return [...xml.matchAll(/<Playlist\b([^>]*)\/?>/gi)].flatMap((match) => {
     const attrs = match[1]!, id = attribute(attrs, "ratingKey"), title = attribute(attrs, "title");
     if (!id || !title) return [];
-    return [{ id, title, ownerId: attribute(attrs, "userId") ?? ownerId }];
+    return [{ id, title, ownerId: attribute(attrs, "userId") }];
   });
 }
-type PlaylistRecord = { id: string; title: string; ownerId: string };
+type PlaylistRecord = { id: string; title: string; ownerId: string | undefined };
 function escapeHtml(value: string): string {
   return value.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
 }
@@ -148,7 +148,7 @@ export function buildApp(options: AppOptions = {}): FastifyInstance {
   }
   async function ownPlaylist(session: Session, id: string): Promise<boolean> {
     const response = await authedPlex(session, "/playlists");
-    const all = playlistList(await bodyOrError(response), session.profileId);
+    const all = playlistList(await bodyOrError(response));
     return all.some((playlist) => playlist.id === id && playlist.ownerId === session.profileId);
   }
   async function musicPlaylistUri(session: Session): Promise<string> {
@@ -243,7 +243,7 @@ export function buildApp(options: AppOptions = {}): FastifyInstance {
     const session = await requireSession(req, reply); if (!session) return;
     try {
       const response = await authedPlex(session, "/playlists");
-      const playlists = playlistList(await bodyOrError(response), session.profileId).filter((p) => p.ownerId === session.profileId);
+      const playlists = playlistList(await bodyOrError(response)).filter((p) => p.ownerId === session.profileId);
       return reply.type("text/html").send(`<!doctype html><html><meta charset="utf-8"><title>Plex playlists</title><h1>Music playlists</h1><p id="error" role="status"></p><a href="/auth/start">Sign in to a Plex account</a><form id="switch"><label>Home profile <select name="userId" id="profiles" required></select></label><input name="pin" type="password" autocomplete="off" placeholder="PIN (if required)"><button>Switch profile</button></form><form id="create"><input name="title" required placeholder="Playlist title"><button>Create</button></form><ul>${playlists.map((p) => `<li>${escapeHtml(p.title)} <button type="button" data-id="${escapeHtml(p.id)}">Delete playlist</button></li>`).join("")}</ul><form id="add"><input name="playlistId" required placeholder="Playlist ID"><input name="trackUri" required placeholder="Track URI"><button>Add track</button></form><form id="remove"><input name="playlistId" required placeholder="Playlist ID"><input name="itemId" required placeholder="Playlist item ID"><button>Remove track</button></form><form id="reorder"><input name="playlistId" required placeholder="Playlist ID"><input name="itemIds" required placeholder="Comma-separated item IDs"><button>Reorder tracks</button></form><script>const csrf=${JSON.stringify(session.csrf)};async function send(url,method,body){const r=await fetch(url,{method,headers:{'content-type':'application/json','x-csrf-token':csrf},body:body?JSON.stringify(body):undefined});if(!r.ok){document.querySelector('#error').textContent=(await r.json()).error;return false}return true}document.querySelector('#create').onsubmit=async e=>{e.preventDefault();if(await send('/playlists','POST',{title:e.target.title.value}))location.reload()};document.querySelectorAll('[data-id]').forEach(b=>b.onclick=async()=>{if(await send('/playlists/'+encodeURIComponent(b.dataset.id),'DELETE'))location.reload()});document.querySelector('#add').onsubmit=async e=>{e.preventDefault();await send('/playlists/'+encodeURIComponent(e.target.playlistId.value)+'/tracks','POST',{trackUri:e.target.trackUri.value})};document.querySelector('#remove').onsubmit=async e=>{e.preventDefault();await send('/playlists/'+encodeURIComponent(e.target.playlistId.value)+'/tracks?itemId='+encodeURIComponent(e.target.itemId.value),'DELETE')};document.querySelector('#reorder').onsubmit=async e=>{e.preventDefault();await send('/playlists/'+encodeURIComponent(e.target.playlistId.value)+'/reorder','POST',{itemIds:e.target.itemIds.value.split(',').map(x=>x.trim())})};document.querySelector('#switch').onsubmit=async e=>{e.preventDefault();if(await send('/auth/switch','POST',{userId:e.target.userId.value,pin:e.target.pin.value}))location.reload()};fetch('/profiles').then(r=>r.ok?r.json():[]).then(users=>{const select=document.querySelector('#profiles');users.forEach(u=>{const option=document.createElement('option');option.value=u.id;option.textContent=u.title+(u.hasPin?' (PIN protected)':'');select.append(option)})})</script></html>`);
     } catch (error) { return sendPlexError(reply, error); }
   });
@@ -251,7 +251,7 @@ export function buildApp(options: AppOptions = {}): FastifyInstance {
     const session = await requireSession(req, reply); if (!session) return;
     try {
       const response = await authedPlex(session, "/playlists");
-      return playlistList(await bodyOrError(response), session.profileId).filter((p) => p.ownerId === session.profileId);
+      return playlistList(await bodyOrError(response)).filter((p) => p.ownerId === session.profileId);
     } catch (error) { return sendPlexError(reply, error); }
   });
   app.addHook("preHandler", async (req, reply) => {
@@ -266,7 +266,7 @@ export function buildApp(options: AppOptions = {}): FastifyInstance {
     try {
       const uri = await musicPlaylistUri(session);
       const response = await authedPlex(session, `/playlists?type=audio&title=${encodeURIComponent(title)}&smart=0&uri=${encodeURIComponent(uri)}`, "POST");
-      return reply.code(201).send(playlistList(await bodyOrError(response), session.profileId));
+      return reply.code(201).send(playlistList(await bodyOrError(response)));
     } catch (error) { return sendPlexError(reply, error); }
   });
   app.post<{ Params: { id: string }; Body: { trackUri?: string } }>("/playlists/:id/tracks", async (req, reply) => {

@@ -1,0 +1,75 @@
+import { afterEach, describe, expect, it } from "vitest";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { buildApp } from "../src/server.js";
+
+const dirs: string[] = [];
+afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
+
+function fixture() {
+  const dir = mkdtempSync(join(tmpdir(), "plex-ops-test-")); dirs.push(dir);
+  const writes: Array<{ method: string; path: string; search: string; token: string }> = [];
+  const fetcher: typeof fetch = async (input, init) => {
+    const url = new URL(String(input)), method = init?.method ?? "GET";
+    const token = new Headers(init?.headers).get("X-Plex-Token") ?? "";
+    if (url.pathname === "/api/v2/pins" && method === "POST") return Response.json({ id: 55, code: "SYNTH-CODE" });
+    if (url.pathname === "/api/v2/pins/55") return Response.json({ authToken: "account-token" });
+    if (url.pathname === "/api/home/users") return new Response('<MediaContainer><User id="profile-a" title="A" hasPassword="0"/><User id="profile-b" title="B" hasPassword="0"/></MediaContainer>');
+    if (url.pathname.endsWith("/switch")) {
+      const id = url.pathname.includes("profile-a") ? "profile-a" : "profile-b";
+      return new Response(`<user authenticationToken="token-${id}"/>`, { status: 201 });
+    }
+    if (url.pathname === "/playlists" && method === "GET") return new Response('<MediaContainer><Playlist ratingKey="playlist-a" title="A list" userId="profile-a"/><Playlist ratingKey="playlist-b" title="B list" userId="profile-b"/></MediaContainer>');
+    if (url.pathname === "/playlists" && method === "POST") {
+      writes.push({ method, path: url.pathname, search: url.search, token });
+      return new Response('<MediaContainer><Playlist ratingKey="new-list" title="New list" userId="profile-a"/></MediaContainer>');
+    }
+    if (url.pathname.startsWith("/playlists/") && method !== "GET") {
+      writes.push({ method, path: url.pathname, search: url.search, token });
+      return new Response("<MediaContainer/>");
+    }
+    return new Response("missing", { status: 404 });
+  };
+  const app = buildApp({ dataDir: dir, appSecret: "playlist-test-secret-longer-than-thirty-two", clientsBaseUrl: "http://clients.mock", plexTvBaseUrl: "http://plex.mock", plexBaseUrl: "http://pms.mock", fetcher });
+  return { app, writes };
+}
+async function session(app: ReturnType<typeof buildApp>, profileId: string): Promise<{ cookie: string; csrf: string }> {
+  const started = await app.inject({ method: "GET", url: "/auth/start" });
+  const state = /const state="([^"]+)"/.exec(started.body)![1]!;
+  const login = await app.inject({ method: "POST", url: `/auth/poll/${state}`, headers: { "x-csrf-token": state } });
+  const accountCookie = login.headers["set-cookie"]!.split(";")[0]!;
+  const accountPage = await app.inject({ method: "GET", url: "/", headers: { cookie: accountCookie } });
+  const accountCsrf = /const csrf="([^"]+)"/.exec(accountPage.body)![1]!;
+  const switched = await app.inject({ method: "POST", url: "/auth/switch", headers: { cookie: accountCookie, "x-csrf-token": accountCsrf, "content-type": "application/json" }, payload: { userId: profileId } });
+  const cookie = switched.headers["set-cookie"]!.split(";")[0]!;
+  const page = await app.inject({ method: "GET", url: "/", headers: { cookie } });
+  return { cookie, csrf: /const csrf="([^"]+)"/.exec(page.body)![1]! };
+}
+
+describe("PMS playlist endpoints with server-side ownership checks", () => {
+  it("lists and creates playlists, adds/removes/reorders items, and denies another profile before writing", async () => {
+    const { app, writes } = fixture();
+    const a = await session(app, "profile-a"), b = await session(app, "profile-b");
+    const list = await app.inject({ method: "GET", url: "/playlists", headers: { cookie: a.cookie } });
+    expect(list.json()).toEqual([{ id: "playlist-a", title: "A list", ownerId: "profile-a" }]);
+    const created = await app.inject({ method: "POST", url: "/playlists", headers: { cookie: a.cookie, "x-csrf-token": a.csrf, "content-type": "application/json" }, payload: { title: "New list" } });
+    expect(created.statusCode).toBe(201);
+    expect(writes.at(-1)?.search).toContain("title=New%20list");
+    const add = await app.inject({ method: "POST", url: "/playlists/playlist-a/tracks", headers: { cookie: a.cookie, "x-csrf-token": a.csrf, "content-type": "application/json" }, payload: { trackUri: "library://synthetic/track/1" } });
+    expect(add.statusCode).toBe(200);
+    expect(writes.at(-1)).toMatchObject({ method: "PUT", path: "/playlists/playlist-a/items" });
+    expect(writes.at(-1)?.search).toContain("uri=library%3A%2F%2Fsynthetic%2Ftrack%2F1");
+    const remove = await app.inject({ method: "DELETE", url: "/playlists/playlist-a/tracks?itemId=item-1", headers: { cookie: a.cookie, "x-csrf-token": a.csrf } });
+    expect(remove.statusCode).toBe(200);
+    expect(writes.at(-1)).toMatchObject({ method: "DELETE", path: "/playlists/playlist-a/items/item-1" });
+    const reorder = await app.inject({ method: "POST", url: "/playlists/playlist-a/reorder", headers: { cookie: a.cookie, "x-csrf-token": a.csrf, "content-type": "application/json" }, payload: { itemIds: ["item-2", "item-1"] } });
+    expect(reorder.statusCode).toBe(200);
+    expect(writes.at(-1)?.search).toContain("playlistItems[0]=item-2");
+    const writeCount = writes.length;
+    const denied = await app.inject({ method: "POST", url: "/playlists/playlist-a/tracks", headers: { cookie: b.cookie, "x-csrf-token": b.csrf, "content-type": "application/json" }, payload: { trackUri: "library://synthetic/track/2" } });
+    expect(denied.statusCode).toBe(404);
+    expect(writes).toHaveLength(writeCount);
+    await app.close();
+  });
+});

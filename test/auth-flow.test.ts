@@ -45,3 +45,40 @@ describe("normal Plex PIN sign-in", () => {
     db.close();
   });
 });
+
+describe("rate-limited Plex PIN polling", () => {
+  it("returns 429 with a rate-limit message when Plex answers 429 on the poll route", async () => {
+    const mock = await MockPlexServer.start(async (input, init) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/api/v2/pins" && init?.method === "POST") return Response.json({ id: 99, code: "SYNTHETIC-CODE-429" });
+      if (url.pathname === "/api/v2/pins/99") return new Response("synthetic rate limited", { status: 429 });
+      return new Response("not found", { status: 404 });
+    });
+    mocks.push(mock);
+    const app = buildApp({ dataDir: tempDir(), appSecret: "synthetic-secret-longer-than-32-characters", clientsBaseUrl: mock.url, plexTvBaseUrl: mock.url, fetcher: fetch });
+    const start = await app.inject({ method: "GET", url: "/auth/start" });
+    expect(start.statusCode).toBe(200);
+    const state = /const state="([^"]+)"/.exec(start.body)?.[1];
+    expect(state).toBeTruthy();
+    const poll = await app.inject({ method: "POST", url: `/auth/poll/${state}`, headers: { "x-csrf-token": state! } });
+    expect(poll.statusCode).toBe(429);
+    expect(poll.json()).toEqual({ error: "Plex is rate limiting sign-in. Wait a minute, then reload." });
+    expect(poll.body).not.toContain("SYNTHETIC-CODE-429");
+    await app.close();
+  });
+
+  it("serves a sign-in page that starts polling at 3000 ms with no 1500 ms interval", async () => {
+    const mock = await MockPlexServer.start(async (input, init) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/api/v2/pins" && init?.method === "POST") return Response.json({ id: 42, code: "SYNTHETIC-CODE" });
+      return new Response("not found", { status: 404 });
+    });
+    mocks.push(mock);
+    const app = buildApp({ dataDir: tempDir(), appSecret: "synthetic-secret-longer-than-32-characters", clientsBaseUrl: mock.url, plexTvBaseUrl: mock.url, fetcher: fetch });
+    const start = await app.inject({ method: "GET", url: "/auth/start" });
+    expect(start.statusCode).toBe(200);
+    expect(start.body).toContain("setTimeout(poll,3000)");
+    expect(start.body).not.toContain(",1500");
+    await app.close();
+  });
+});

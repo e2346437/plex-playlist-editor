@@ -188,7 +188,7 @@ export function buildApp(options: AppOptions = {}): FastifyInstance {
       const state = randomBytes(24).toString("base64url");
       pending.set(state, { pinId: data.id, code: data.code, createdAt: Date.now() });
       const url = `https://app.plex.tv/auth#?clientID=${CLIENT}&code=${encodeURIComponent(data.code)}`;
-      return reply.type("text/html").send(`<!doctype html><meta charset="utf-8"><title>Sign in</title><a href="${escapeHtml(url)}" rel="noreferrer">Continue with Plex</a><p>Waiting for Plex authorization…</p><script>const state=${JSON.stringify(state)};async function poll(){const r=await fetch('/auth/poll/'+encodeURIComponent(state),{method:'POST',headers:{'x-csrf-token':state}});if(r.ok){location.href='/';return}if(r.status!==202){document.querySelector('p').textContent=(await r.json()).error;return}setTimeout(poll,1500)}poll()</script>`);
+      return reply.type("text/html").send(`<!doctype html><meta charset="utf-8"><title>Sign in</title><a href="${escapeHtml(url)}" rel="noreferrer">Continue with Plex</a><p>Waiting for Plex authorization…</p><script>const state=${JSON.stringify(state)};let delay=3000;async function poll(){const r=await fetch('/auth/poll/'+encodeURIComponent(state),{method:'POST',headers:{'x-csrf-token':state}});if(r.ok){location.href='/';return}if(r.status===429){document.querySelector('p').textContent='Plex is rate limiting sign-in. Wait a minute, then reload this page.';return}if(r.status===202){setTimeout(poll,3000);return}delay=Math.min(delay*2,30000);document.querySelector('p').textContent=(await r.json()).error;setTimeout(poll,delay)}poll()</script>`);
     } catch (error) { return sendPlexError(reply, error); }
   });
   app.post<{ Params: { state: string } }>("/auth/poll/:state", async (req, reply) => {
@@ -210,7 +210,10 @@ export function buildApp(options: AppOptions = {}): FastifyInstance {
       pending.delete(req.params.state);
       await establish(reply, String(user.id), data.authToken);
       return reply.send({ status: "signed-in" });
-    } catch (error) { return sendPlexError(reply, error); }
+    } catch (error) {
+      if (error instanceof PlexHttpError && error.status === 429) return reply.code(429).send({ error: "Plex is rate limiting sign-in. Wait a minute, then reload." });
+      return sendPlexError(reply, error);
+    }
   });
   app.get("/profiles", async (req, reply) => {
     const session = await requireSession(req, reply); if (!session) return;

@@ -69,7 +69,7 @@ describe("rate-limited Plex PIN polling", () => {
     await app.close();
   });
 
-  it("serves a sign-in page that starts polling at 3000 ms with no 1500 ms interval", async () => {
+  it("serves a sign-in page that starts polling at 10000 ms with no 1500 ms interval", async () => {
     const mock = await MockPlexServer.start(async (input, init) => {
       const url = new URL(String(input));
       if (url.pathname === "/api/v2/pins" && init?.method === "POST") return Response.json({ id: 42, code: "SYNTHETIC-CODE" });
@@ -79,8 +79,23 @@ describe("rate-limited Plex PIN polling", () => {
     const app = buildApp({ dataDir: tempDir(), appSecret: "synthetic-secret-longer-than-32-characters", clientsBaseUrl: mock.url, plexTvBaseUrl: mock.url, fetcher: fetch });
     const start = await app.inject({ method: "GET", url: "/auth/start" });
     expect(start.statusCode).toBe(200);
-    expect(start.body).toContain("setTimeout(poll,3000)");
+    expect(start.body).toContain("setTimeout(poll,10000)");
     expect(start.body).not.toContain(",1500");
+    await app.close();
+  });
+
+  it("serves a sign-in page that stops polling after 10 minutes", async () => {
+    const mock = await MockPlexServer.start(async (input, init) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/api/v2/pins" && init?.method === "POST") return Response.json({ id: 43, code: "SYNTHETIC-CODE" });
+      return new Response("not found", { status: 404 });
+    });
+    mocks.push(mock);
+    const app = buildApp({ dataDir: tempDir(), appSecret: "synthetic-secret-longer-than-32-characters", clientsBaseUrl: mock.url, plexTvBaseUrl: mock.url, fetcher: fetch });
+    const start = await app.inject({ method: "GET", url: "/auth/start" });
+    expect(start.statusCode).toBe(200);
+    expect(start.body).toContain("Sign-in timed out. Reload this page to start again.");
+    expect(start.body).toContain("600000");
     await app.close();
   });
 });

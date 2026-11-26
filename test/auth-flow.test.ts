@@ -4,22 +4,26 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { buildApp } from "../src/server.js";
+import { MockPlexServer } from "./mock-plex.js";
 
 const dirs: string[] = [];
-afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
+const mocks: MockPlexServer[] = [];
+afterEach(async () => { for (const mock of mocks.splice(0)) await mock.close(); for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
 function tempDir(): string { const dir = mkdtempSync(join(tmpdir(), "plex-editor-test-")); dirs.push(dir); return dir; }
 
 describe("normal Plex PIN sign-in", () => {
   it("creates a PIN, returns Plex's auth URL, signs the device JWT, polls and stores only the token encrypted", async () => {
     const calls: Array<{ url: URL; init?: RequestInit }> = [];
-    const fetcher: typeof fetch = async (input, init) => {
+    const mock = await MockPlexServer.start(async (input, init) => {
       const url = new URL(String(input)); calls.push({ url, init });
       if (url.pathname === "/api/v2/pins" && init?.method === "POST") return Response.json({ id: 718, code: "SYNTHETIC-CODE" });
       if (url.pathname === "/api/v2/pins/718") return Response.json({ authToken: "synthetic-account-token" });
+      if (url.pathname === "/api/v2/user") return Response.json({ id: "synthetic-account-id" });
       return new Response("not found", { status: 404 });
-    };
+    });
+    mocks.push(mock);
     const dataDir = tempDir();
-    const app = buildApp({ dataDir, appSecret: "synthetic-secret-longer-than-32-characters", clientsBaseUrl: "http://clients.mock", fetcher });
+    const app = buildApp({ dataDir, appSecret: "synthetic-secret-longer-than-32-characters", clientsBaseUrl: mock.url, plexTvBaseUrl: mock.url, fetcher: fetch });
     const start = await app.inject({ method: "GET", url: "/auth/start" });
     expect(start.statusCode).toBe(200);
     expect(start.body).toContain("https://app.plex.tv/auth#?clientID=plex-playlist-editor-v1&amp;code=SYNTHETIC-CODE");
@@ -28,8 +32,8 @@ describe("normal Plex PIN sign-in", () => {
     const poll = await app.inject({ method: "POST", url: `/auth/poll/${state}`, headers: { "x-csrf-token": state! } });
     expect(poll.statusCode).toBe(200);
     expect(poll.headers["set-cookie"]).toContain("HttpOnly; Secure; SameSite=Lax");
-    expect(calls[1]?.url.pathname).toBe("/api/v2/pins/718");
-    const jwt = calls[1]?.url.searchParams.get("deviceJWT");
+    const pollRequest = calls.find((call) => call.url.pathname === "/api/v2/pins/718")!;
+    const jwt = pollRequest.url.searchParams.get("deviceJWT");
     expect(jwt?.split(".")).toHaveLength(3);
     expect(JSON.parse(Buffer.from(jwt!.split(".")[1]!, "base64url").toString()).aud).toBe("plex.tv");
     expect(JSON.parse(Buffer.from(jwt!.split(".")[0]!, "base64url").toString()).alg).toBe("EdDSA");

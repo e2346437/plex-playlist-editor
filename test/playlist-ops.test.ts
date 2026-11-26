@@ -3,18 +3,21 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildApp } from "../src/server.js";
+import { MockPlexServer } from "./mock-plex.js";
 
 const dirs: string[] = [];
-afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
+const mocks: MockPlexServer[] = [];
+afterEach(async () => { for (const mock of mocks.splice(0)) await mock.close(); for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
 
-function fixture() {
+async function fixture() {
   const dir = mkdtempSync(join(tmpdir(), "plex-ops-test-")); dirs.push(dir);
   const writes: Array<{ method: string; path: string; search: string; token: string }> = [];
-  const fetcher: typeof fetch = async (input, init) => {
+  const mock = await MockPlexServer.start(async (input, init) => {
     const url = new URL(String(input)), method = init?.method ?? "GET";
     const token = new Headers(init?.headers).get("X-Plex-Token") ?? "";
     if (url.pathname === "/api/v2/pins" && method === "POST") return Response.json({ id: 55, code: "SYNTH-CODE" });
     if (url.pathname === "/api/v2/pins/55") return Response.json({ authToken: "account-token" });
+    if (url.pathname === "/api/v2/user") return Response.json({ id: "account" });
     if (url.pathname === "/api/home/users") return new Response('<MediaContainer><User id="profile-a" title="A" hasPassword="0"/><User id="profile-b" title="B" hasPassword="0"/></MediaContainer>');
     if (url.pathname.endsWith("/switch")) {
       const id = url.pathname.includes("profile-a") ? "profile-a" : "profile-b";
@@ -25,13 +28,16 @@ function fixture() {
       writes.push({ method, path: url.pathname, search: url.search, token });
       return new Response('<MediaContainer><Playlist ratingKey="new-list" title="New list" userId="profile-a"/></MediaContainer>');
     }
+    if (url.pathname === "/identity") return new Response('<MediaContainer machineIdentifier="synthetic-server-id"/>');
+    if (url.pathname === "/library/sections") return new Response('<MediaContainer><Directory key="/library/sections/music-1" type="artist" title="Synthetic Music"/></MediaContainer>');
     if (url.pathname.startsWith("/playlists/") && method !== "GET") {
       writes.push({ method, path: url.pathname, search: url.search, token });
       return new Response("<MediaContainer/>");
     }
     return new Response("missing", { status: 404 });
-  };
-  const app = buildApp({ dataDir: dir, appSecret: "playlist-test-secret-longer-than-thirty-two", clientsBaseUrl: "http://clients.mock", plexTvBaseUrl: "http://plex.mock", plexBaseUrl: "http://pms.mock", fetcher });
+  });
+  mocks.push(mock);
+  const app = buildApp({ dataDir: dir, appSecret: "playlist-test-secret-longer-than-thirty-two", clientsBaseUrl: mock.url, plexTvBaseUrl: mock.url, plexBaseUrl: mock.url, fetcher: fetch });
   return { app, writes };
 }
 async function session(app: ReturnType<typeof buildApp>, profileId: string): Promise<{ cookie: string; csrf: string }> {
@@ -49,13 +55,14 @@ async function session(app: ReturnType<typeof buildApp>, profileId: string): Pro
 
 describe("PMS playlist endpoints with server-side ownership checks", () => {
   it("lists and creates playlists, adds/removes/reorders items, and denies another profile before writing", async () => {
-    const { app, writes } = fixture();
+    const { app, writes } = await fixture();
     const a = await session(app, "profile-a"), b = await session(app, "profile-b");
     const list = await app.inject({ method: "GET", url: "/playlists", headers: { cookie: a.cookie } });
     expect(list.json()).toEqual([{ id: "playlist-a", title: "A list", ownerId: "profile-a" }]);
     const created = await app.inject({ method: "POST", url: "/playlists", headers: { cookie: a.cookie, "x-csrf-token": a.csrf, "content-type": "application/json" }, payload: { title: "New list" } });
     expect(created.statusCode).toBe(201);
     expect(writes.at(-1)?.search).toContain("title=New%20list");
+    expect(writes.at(-1)?.search).toContain("server%3A%2F%2Fsynthetic-server-id%2Fcom.plexapp.plugins.library%2Flibrary%2Fsections%2Fmusic-1");
     const add = await app.inject({ method: "POST", url: "/playlists/playlist-a/tracks", headers: { cookie: a.cookie, "x-csrf-token": a.csrf, "content-type": "application/json" }, payload: { trackUri: "library://synthetic/track/1" } });
     expect(add.statusCode).toBe(200);
     expect(writes.at(-1)).toMatchObject({ method: "PUT", path: "/playlists/playlist-a/items" });

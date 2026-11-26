@@ -2,6 +2,7 @@ import Fastify, { type FastifyInstance, type FastifyRequest, type FastifyReply }
 import { createCipheriv, createDecipheriv, createHash, createPrivateKey, generateKeyPairSync, randomBytes, randomUUID, sign } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
+import type { Writable } from "node:stream";
 import { DatabaseSync } from "node:sqlite";
 
 const COOKIE = "plex_session";
@@ -91,9 +92,10 @@ export type AppOptions = {
   appSecret?: string;
   fetcher?: typeof fetch;
   sessionTtlMs?: number;
+  logStream?: Writable;
 };
 export function buildApp(options: AppOptions = {}): FastifyInstance {
-  const app = Fastify({ logger: { redact: ["req.headers.cookie", "req.headers.x-plex-token", "req.body.pin"] } });
+  const app = Fastify({ logger: { redact: ["req.headers.cookie", "req.headers.x-plex-token", "req.body.pin"], ...(options.logStream ? { stream: options.logStream } : {}) } });
   app.get("/healthz", async () => ({ status: "ok" }));
   const secret = options.appSecret ?? process.env.APP_SECRET ?? randomBytes(32).toString("base64url");
   const dbPath = join(options.dataDir ?? process.env.DATA_DIR ?? ".", "sessions.sqlite");
@@ -149,9 +151,22 @@ export function buildApp(options: AppOptions = {}): FastifyInstance {
     const all = playlistList(await bodyOrError(response), session.profileId);
     return all.some((playlist) => playlist.id === id && playlist.ownerId === session.profileId);
   }
+  async function musicPlaylistUri(session: Session): Promise<string> {
+    const identityResponse = await authedPlex(session, "/identity");
+    const serverId = attribute(await bodyOrError(identityResponse), "machineIdentifier");
+    if (!serverId) throw new Error("Plex server identity is unavailable");
+    const sectionsResponse = await authedPlex(session, "/library/sections");
+    const xml = await bodyOrError(sectionsResponse);
+    const section = [...xml.matchAll(/<Directory\b([^>]*)\/?>/gi)].map((match) => match[1]!)
+      .find((attrs) => ["artist", "music"].includes((attribute(attrs, "type") ?? "").toLowerCase()));
+    const key = section ? attribute(section, "key") : undefined;
+    if (!key) throw new Error("No music library was found on this Plex server");
+    return `server://${serverId}/com.plexapp.plugins.library${key}`;
+  }
   async function sendPlexError(reply: FastifyReply, error: unknown): Promise<unknown> {
     if (error instanceof PlexNetworkError) return reply.code(502).send({ error: "Could not reach Plex. Check the server and try again." });
     if (error instanceof PlexHttpError) return reply.code(error.status === 401 ? 401 : error.status === 404 ? 404 : error.status >= 500 ? 503 : 502).send({ error: plexErrorMessage(error.status, error.body) });
+    if (error instanceof Error) return reply.code(502).send({ error: error.message });
     throw error;
   }
   async function requireCsrf(req: FastifyRequest, reply: FastifyReply): Promise<Session | undefined> {
@@ -187,8 +202,13 @@ export function buildApp(options: AppOptions = {}): FastifyInstance {
       });
       const data = responseJson<{ authToken?: string }>(await bodyOrError(response));
       if (!data.authToken) return reply.code(202).send({ status: "pending" });
+      const userResponse = await plexCall(`${plexTv}/api/v2/user`, {
+        headers: { "X-Plex-Client-Identifier": CLIENT, "X-Plex-Token": data.authToken, Accept: "application/json" },
+      });
+      const user = responseJson<{ id?: string | number }>(await bodyOrError(userResponse));
+      if (!user.id) return reply.code(502).send({ error: "Plex did not identify the signed-in account" });
       pending.delete(req.params.state);
-      await establish(reply, "account", data.authToken);
+      await establish(reply, String(user.id), data.authToken);
       return reply.send({ status: "signed-in" });
     } catch (error) { return sendPlexError(reply, error); }
   });
@@ -224,7 +244,7 @@ export function buildApp(options: AppOptions = {}): FastifyInstance {
     try {
       const response = await authedPlex(session, "/playlists");
       const playlists = playlistList(await bodyOrError(response), session.profileId).filter((p) => p.ownerId === session.profileId);
-      return reply.type("text/html").send(`<!doctype html><html><meta charset="utf-8"><title>Plex playlists</title><h1>Music playlists</h1><p id="error" role="status"></p><a href="/auth/start">Sign in to a Plex account</a><form id="switch"><label>Home profile <select name="userId" id="profiles" required></select></label><input name="pin" type="password" autocomplete="off" placeholder="PIN (if required)"><button>Switch profile</button></form><form id="create"><input name="title" required placeholder="Playlist title"><button>Create</button></form><ul>${playlists.map((p) => `<li>${escapeHtml(p.title)} <button type="button" data-id="${escapeHtml(p.id)}">Delete playlist</button></li>`).join("")}</ul><form id="add"><input name="playlistId" required placeholder="Playlist ID"><input name="trackUri" required placeholder="Track URI"><button>Add track</button></form><form id="remove"><input name="playlistId" required placeholder="Playlist ID"><input name="itemId" required placeholder="Playlist item ID"><button>Remove track</button></form><form id="reorder"><input name="playlistId" required placeholder="Playlist ID"><input name="itemIds" required placeholder="Comma-separated item IDs"><button>Reorder tracks</button></form><script>const csrf=${JSON.stringify(session.csrf)};async function send(url,method,body){const r=await fetch(url,{method,headers:{'content-type':'application/json','x-csrf-token':csrf},body:body?JSON.stringify(body):undefined});if(!r.ok){document.querySelector('#error').textContent=(await r.json()).error;return false}return true}document.querySelector('#create').onsubmit=async e=>{e.preventDefault();if(await send('/playlists','POST',{title:e.target.title.value}))location.reload()};document.querySelectorAll('[data-id]').forEach(b=>b.onclick=async()=>{if(await send('/playlists/'+encodeURIComponent(b.dataset.id),'DELETE'))location.reload()});document.querySelector('#add').onsubmit=async e=>{e.preventDefault();await send('/playlists/'+encodeURIComponent(e.target.playlistId.value)+'/tracks','POST',{trackUri:e.target.trackUri.value})};document.querySelector('#remove').onsubmit=async e=>{e.preventDefault();await send('/playlists/'+encodeURIComponent(e.target.playlistId.value)+'/tracks?itemId='+encodeURIComponent(e.target.itemId.value),'DELETE')};document.querySelector('#reorder').onsubmit=async e=>{e.preventDefault();await send('/playlists/'+encodeURIComponent(e.target.playlistId.value)+'/reorder','POST',{itemIds:e.target.itemIds.value.split(',').map(x=>x.trim())})};document.querySelector('#switch').onsubmit=async e=>{e.preventDefault();await send('/auth/switch','POST',{userId:e.target.userId.value,pin:e.target.pin.value})};fetch('/profiles').then(r=>r.ok?r.json():[]).then(users=>{document.querySelector('#profiles').innerHTML=users.map(u=>'<option value="'+u.id+'" data-pin="'+u.hasPin+'">'+u.title+(u.hasPin?' (PIN protected)':'')+'</option>').join('')})</script></html>`);
+      return reply.type("text/html").send(`<!doctype html><html><meta charset="utf-8"><title>Plex playlists</title><h1>Music playlists</h1><p id="error" role="status"></p><a href="/auth/start">Sign in to a Plex account</a><form id="switch"><label>Home profile <select name="userId" id="profiles" required></select></label><input name="pin" type="password" autocomplete="off" placeholder="PIN (if required)"><button>Switch profile</button></form><form id="create"><input name="title" required placeholder="Playlist title"><button>Create</button></form><ul>${playlists.map((p) => `<li>${escapeHtml(p.title)} <button type="button" data-id="${escapeHtml(p.id)}">Delete playlist</button></li>`).join("")}</ul><form id="add"><input name="playlistId" required placeholder="Playlist ID"><input name="trackUri" required placeholder="Track URI"><button>Add track</button></form><form id="remove"><input name="playlistId" required placeholder="Playlist ID"><input name="itemId" required placeholder="Playlist item ID"><button>Remove track</button></form><form id="reorder"><input name="playlistId" required placeholder="Playlist ID"><input name="itemIds" required placeholder="Comma-separated item IDs"><button>Reorder tracks</button></form><script>const csrf=${JSON.stringify(session.csrf)};async function send(url,method,body){const r=await fetch(url,{method,headers:{'content-type':'application/json','x-csrf-token':csrf},body:body?JSON.stringify(body):undefined});if(!r.ok){document.querySelector('#error').textContent=(await r.json()).error;return false}return true}document.querySelector('#create').onsubmit=async e=>{e.preventDefault();if(await send('/playlists','POST',{title:e.target.title.value}))location.reload()};document.querySelectorAll('[data-id]').forEach(b=>b.onclick=async()=>{if(await send('/playlists/'+encodeURIComponent(b.dataset.id),'DELETE'))location.reload()});document.querySelector('#add').onsubmit=async e=>{e.preventDefault();await send('/playlists/'+encodeURIComponent(e.target.playlistId.value)+'/tracks','POST',{trackUri:e.target.trackUri.value})};document.querySelector('#remove').onsubmit=async e=>{e.preventDefault();await send('/playlists/'+encodeURIComponent(e.target.playlistId.value)+'/tracks?itemId='+encodeURIComponent(e.target.itemId.value),'DELETE')};document.querySelector('#reorder').onsubmit=async e=>{e.preventDefault();await send('/playlists/'+encodeURIComponent(e.target.playlistId.value)+'/reorder','POST',{itemIds:e.target.itemIds.value.split(',').map(x=>x.trim())})};document.querySelector('#switch').onsubmit=async e=>{e.preventDefault();if(await send('/auth/switch','POST',{userId:e.target.userId.value,pin:e.target.pin.value}))location.reload()};fetch('/profiles').then(r=>r.ok?r.json():[]).then(users=>{const select=document.querySelector('#profiles');users.forEach(u=>{const option=document.createElement('option');option.value=u.id;option.textContent=u.title+(u.hasPin?' (PIN protected)':'');select.append(option)})})</script></html>`);
     } catch (error) { return sendPlexError(reply, error); }
   });
   app.get("/playlists", async (req, reply) => {
@@ -244,36 +264,46 @@ export function buildApp(options: AppOptions = {}): FastifyInstance {
     const session = getSession(req); if (!session) return reply.code(401).send({ error: "Sign in required" });
     const title = req.body?.title?.trim(); if (!title) return reply.code(400).send({ error: "Playlist title is required" });
     try {
-      const response = await authedPlex(session, `/playlists?type=audio&title=${encodeURIComponent(title)}&smart=0`, "POST");
+      const uri = await musicPlaylistUri(session);
+      const response = await authedPlex(session, `/playlists?type=audio&title=${encodeURIComponent(title)}&smart=0&uri=${encodeURIComponent(uri)}`, "POST");
       return reply.code(201).send(playlistList(await bodyOrError(response), session.profileId));
     } catch (error) { return sendPlexError(reply, error); }
   });
   app.post<{ Params: { id: string }; Body: { trackUri?: string } }>("/playlists/:id/tracks", async (req, reply) => {
     const session = getSession(req); if (!session) return reply.code(401).send({ error: "Sign in required" });
-    if (!await ownPlaylist(session, req.params.id)) return reply.code(404).send({ error: "Playlist not found" });
     if (!req.body?.trackUri) return reply.code(400).send({ error: "Track URI is required" });
     try {
+      if (!await ownPlaylist(session, req.params.id)) return reply.code(404).send({ error: "Playlist not found" });
       const response = await authedPlex(session, `/playlists/${encodeURIComponent(req.params.id)}/items?uri=${encodeURIComponent(req.body.trackUri)}`, "PUT");
       await bodyOrError(response); return reply.send({ status: "ok" });
     } catch (error) { return sendPlexError(reply, error); }
   });
   app.delete<{ Params: { id: string }; Querystring: { itemId?: string } }>("/playlists/:id/tracks", async (req, reply) => {
     const session = getSession(req); if (!session) return reply.code(401).send({ error: "Sign in required" });
-    if (!await ownPlaylist(session, req.params.id)) return reply.code(404).send({ error: "Playlist not found" });
     if (!req.query.itemId) return reply.code(400).send({ error: "Playlist item ID is required" });
     try {
+      if (!await ownPlaylist(session, req.params.id)) return reply.code(404).send({ error: "Playlist not found" });
       const response = await authedPlex(session, `/playlists/${encodeURIComponent(req.params.id)}/items/${encodeURIComponent(req.query.itemId)}`, "DELETE");
       await bodyOrError(response); return reply.send({ status: "ok" });
     } catch (error) { return sendPlexError(reply, error); }
   });
   app.post<{ Params: { id: string }; Body: { itemIds?: string[] } }>("/playlists/:id/reorder", async (req, reply) => {
     const session = getSession(req); if (!session) return reply.code(401).send({ error: "Sign in required" });
-    if (!await ownPlaylist(session, req.params.id)) return reply.code(404).send({ error: "Playlist not found" });
     if (!Array.isArray(req.body?.itemIds) || req.body.itemIds.length === 0) return reply.code(400).send({ error: "Playlist item order is required" });
     try {
+      if (!await ownPlaylist(session, req.params.id)) return reply.code(404).send({ error: "Playlist not found" });
       const query = req.body.itemIds.map((id, i) => `playlistItems[${i}]=${encodeURIComponent(id)}`).join("&");
       const response = await authedPlex(session, `/playlists/${encodeURIComponent(req.params.id)}/items?${query}`, "PUT");
       await bodyOrError(response); return reply.send({ status: "ok" });
+    } catch (error) { return sendPlexError(reply, error); }
+  });
+  app.delete<{ Params: { id: string } }>("/playlists/:id", async (req, reply) => {
+    const session = getSession(req); if (!session) return reply.code(401).send({ error: "Sign in required" });
+    try {
+      if (!await ownPlaylist(session, req.params.id)) return reply.code(404).send({ error: "Playlist not found" });
+      const response = await authedPlex(session, `/playlists/${encodeURIComponent(req.params.id)}`, "DELETE");
+      await bodyOrError(response);
+      return reply.send({ status: "ok" });
     } catch (error) { return sendPlexError(reply, error); }
   });
   app.addHook("onClose", async () => store.close());

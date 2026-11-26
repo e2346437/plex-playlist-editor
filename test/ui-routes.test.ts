@@ -49,3 +49,33 @@ describe("server-rendered mutation forms", () => {
     await app.close();
   });
 });
+
+describe("unauthenticated visitors", () => {
+  it("redirects GET / to /auth/start without a session and serves 200 with a valid session", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "plex-ui-test-"));
+    dirs.push(dir);
+    const mock = await MockPlexServer.start(async (input, init) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/api/v2/pins" && init?.method === "POST") return Response.json({ id: 91, code: "UI-SYNTH-CODE" });
+      if (url.pathname === "/api/v2/pins/91") return Response.json({ authToken: "UI-SYNTH-TOKEN" });
+      if (url.pathname === "/api/v2/user") return Response.json({ id: "ui-account" });
+      if (url.pathname === "/playlists") return new Response("<MediaContainer/>");
+      return new Response("missing", { status: 404 });
+    });
+    mocks.push(mock);
+    const app = buildApp({
+      dataDir: dir, appSecret: "ui-test-secret-longer-than-thirty-two-characters",
+      clientsBaseUrl: mock.url, plexTvBaseUrl: mock.url, plexBaseUrl: mock.url, fetcher: fetch,
+    });
+    const anon = await app.inject({ method: "GET", url: "/" });
+    expect(anon.statusCode).toBe(302);
+    expect(anon.headers.location).toBe("/auth/start");
+    const start = await app.inject({ method: "GET", url: "/auth/start" });
+    const state = /const state="([^"]+)"/.exec(start.body)![1]!;
+    const signIn = await app.inject({ method: "POST", url: `/auth/poll/${state}`, headers: { "x-csrf-token": state } });
+    const cookie = signIn.headers["set-cookie"]!.split(";")[0]!;
+    const authed = await app.inject({ method: "GET", url: "/", headers: { cookie } });
+    expect(authed.statusCode).toBe(200);
+    await app.close();
+  });
+});

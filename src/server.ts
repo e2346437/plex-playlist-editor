@@ -240,7 +240,8 @@ export function buildApp(options: AppOptions = {}): FastifyInstance {
   });
 
   app.get("/", async (req, reply) => {
-    const session = await requireSession(req, reply); if (!session) return;
+    const session = getSession(req);
+    if (!session) return reply.code(302).redirect("/auth/start");
     try {
       const response = await authedPlex(session, "/playlists");
       const playlists = playlistList(await bodyOrError(response)).filter((p) => p.ownerId === session.profileId);

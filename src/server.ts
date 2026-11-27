@@ -212,7 +212,7 @@ export function buildApp(options: AppOptions = {}): FastifyInstance {
       const response = await plexCall(`${clients}/api/v2/pins?strong=true`, {
         method: "POST",
         headers: { "X-Plex-Client-Identifier": CLIENT, "Content-Type": "application/json", Accept: "application/json" },
-        body: JSON.stringify({ strong: true, publicKey: publicJwk }),
+        body: JSON.stringify({ strong: true, jwk: { kty: publicJwk.kty, crv: publicJwk.crv, x: publicJwk.x, kid: keyId, alg: "EdDSA", use: "sig" } }),
       });
       const data = responseJson<{ id?: number; code?: string; expiresIn?: number; expiresAt?: string | number; expires_at?: string | number }>(await bodyOrError(response));
       if (!data.id || !data.code) return reply.code(502).send({ error: "Plex did not create a sign-in PIN" });

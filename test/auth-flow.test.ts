@@ -117,3 +117,44 @@ describe("rate-limited Plex PIN polling", () => {
     await app.close();
   });
 });
+
+describe("PIN create request body", () => {
+  it("sends the device public key as a jwk per the Plex spec, with no publicKey or private d field", async () => {
+    const calls: Array<{ url: URL; init?: RequestInit }> = [];
+    const mock = await MockPlexServer.start(async (input, init) => {
+      const url = new URL(String(input)); calls.push({ url, init });
+      if (url.pathname === "/api/v2/pins" && init?.method === "POST") return Response.json({ id: 717, code: "SYNTHETIC-CODE-JWK" });
+      if (url.pathname === "/api/v2/pins/717") return Response.json({ authToken: "synthetic-account-token-jwk" });
+      if (url.pathname === "/api/v2/user") return Response.json({ id: "synthetic-account-id-jwk" });
+      return new Response("not found", { status: 404 });
+    });
+    mocks.push(mock);
+    const app = buildApp({ dataDir: tempDir(), appSecret: "synthetic-secret-longer-than-32-characters", clientsBaseUrl: mock.url, plexTvBaseUrl: mock.url, fetcher: fetch });
+    const start = await app.inject({ method: "GET", url: "/auth/start" });
+    expect(start.statusCode).toBe(200);
+    const create = calls.find((call) => call.url.pathname === "/api/v2/pins" && call.init?.method === "POST")!;
+    const body = JSON.parse(String(create.init?.body)) as { strong?: unknown; jwk?: { kty?: unknown; crv?: unknown; x?: unknown; kid?: unknown; alg?: unknown; use?: unknown; d?: unknown }; publicKey?: unknown };
+    expect(body.strong).toBe(true);
+    expect(body.jwk).toBeDefined();
+    expect(body.jwk!.kty).toBe("OKP");
+    expect(body.jwk!.crv).toBe("Ed25519");
+    expect(body.jwk!.alg).toBe("EdDSA");
+    expect(body.jwk!.use).toBe("sig");
+    expect(typeof body.jwk!.x).toBe("string");
+    expect(body.jwk!.x).toBeTruthy();
+    expect(body.publicKey).toBeUndefined();
+    expect(body.jwk!.d).toBeUndefined();
+    expect(JSON.stringify(body)).not.toContain("publicKey");
+    expect(JSON.stringify(body)).not.toContain('"d"');
+    const cookie = start.headers["set-cookie"]!.split(";")[0]!;
+    const state = /const state="([^"]+)"/.exec(start.body)?.[1];
+    expect(state).toBeTruthy();
+    const poll = await app.inject({ method: "POST", url: `/auth/poll/${state}`, headers: { "x-csrf-token": state!, cookie } });
+    expect(poll.statusCode).toBe(200);
+    const pollRequest = calls.find((call) => call.url.pathname === "/api/v2/pins/717")!;
+    const jwt = pollRequest.url.searchParams.get("deviceJWT")!;
+    const jwtKid = JSON.parse(Buffer.from(jwt.split(".")[0]!, "base64url").toString()).kid;
+    expect(body.jwk!.kid).toBe(jwtKid);
+    await app.close();
+  });
+});

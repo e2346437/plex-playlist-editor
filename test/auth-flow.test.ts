@@ -98,4 +98,22 @@ describe("rate-limited Plex PIN polling", () => {
     expect(start.body).toContain("600000");
     await app.close();
   });
+
+  it("checks 202 before r.ok so a pending poll does not redirect to /", async () => {
+    const mock = await MockPlexServer.start(async (input, init) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/api/v2/pins" && init?.method === "POST") return Response.json({ id: 44, code: "SYNTHETIC-CODE" });
+      return new Response("not found", { status: 404 });
+    });
+    mocks.push(mock);
+    const app = buildApp({ dataDir: tempDir(), appSecret: "synthetic-secret-longer-than-32-characters", clientsBaseUrl: mock.url, plexTvBaseUrl: mock.url, fetcher: fetch });
+    const start = await app.inject({ method: "GET", url: "/auth/start" });
+    expect(start.statusCode).toBe(200);
+    const body = start.body;
+    expect(body.indexOf("r.status===202")).toBeGreaterThanOrEqual(0);
+    expect(body.indexOf("r.status===202")).toBeLessThan(body.indexOf("r.ok"));
+    const pendingBranch = body.slice(body.indexOf("r.status===202"), body.indexOf("r.ok"));
+    expect(pendingBranch).not.toContain("location.href");
+    await app.close();
+  });
 });

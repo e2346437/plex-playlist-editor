@@ -47,6 +47,27 @@ describe("normal Plex PIN sign-in", () => {
   });
 });
 
+describe("sign-in page link", () => {
+  it("opens the Plex link in a new tab with noopener rel", async () => {
+    const mock = await MockPlexServer.start(async (input, init) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/api/v2/pins" && init?.method === "POST") return Response.json({ id: 45, code: "SYNTHETIC-CODE" });
+      return new Response("not found", { status: 404 });
+    });
+    mocks.push(mock);
+    const app = buildApp({ dataDir: tempDir(), appSecret: "synthetic-secret-longer-than-32-characters", clientsBaseUrl: mock.url, plexTvBaseUrl: mock.url, fetcher: fetch });
+    const start = await app.inject({ method: "GET", url: "/auth/start" });
+    expect(start.statusCode).toBe(200);
+    const link = /<a href="[^"]*"[^>]*>/.exec(start.body)?.[0];
+    expect(link).toBeTruthy();
+    expect(link).toContain('target="_blank"');
+    expect(link).toContain('rel="noopener noreferrer"');
+    expect(link).toContain("noopener");
+    expect(start.body).toContain("Approve in the Plex tab that just opened. This page will continue automatically.");
+    await app.close();
+  });
+});
+
 describe("rate-limited Plex PIN polling", () => {
   it("returns 429 with a rate-limit message when Plex answers 429 on the poll route", async () => {
     const mock = await MockPlexServer.start(async (input, init) => {

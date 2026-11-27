@@ -155,6 +155,7 @@ describe("PIN create request body", () => {
     const start = await app.inject({ method: "GET", url: "/auth/start" });
     expect(start.statusCode).toBe(200);
     const create = calls.find((call) => call.url.pathname === "/api/v2/pins" && call.init?.method === "POST")!;
+    expect(create.url.search).toBe("");
     const body = JSON.parse(String(create.init?.body)) as { strong?: unknown; jwk?: { kty?: unknown; crv?: unknown; x?: unknown; kid?: unknown; alg?: unknown; use?: unknown; d?: unknown }; publicKey?: unknown };
     expect(body.strong).toBe(true);
     expect(body.jwk).toBeDefined();

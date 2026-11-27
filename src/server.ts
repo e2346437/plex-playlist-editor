@@ -209,7 +209,7 @@ export function buildApp(options: AppOptions = {}): FastifyInstance {
     try {
       const existing = store.getPendingPin(browserId);
       if (existing) return reply.type("text/html").send(signInPage(existing.state, existing.code));
-      const response = await plexCall(`${clients}/api/v2/pins?strong=true`, {
+      const response = await plexCall(`${clients}/api/v2/pins`, {
         method: "POST",
         headers: { "X-Plex-Client-Identifier": CLIENT, "Content-Type": "application/json", Accept: "application/json" },
         body: JSON.stringify({ strong: true, jwk: { kty: publicJwk.kty, crv: publicJwk.crv, x: publicJwk.x, kid: keyId, alg: "EdDSA", use: "sig" } }),

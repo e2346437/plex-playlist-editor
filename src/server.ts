@@ -110,7 +110,7 @@ function pinExpiry(data: { expiresIn?: unknown; expiresAt?: unknown; expires_at?
 }
 function signInPage(state: string, code: string): string {
   const url = `https://app.plex.tv/auth#?clientID=${CLIENT}&code=${encodeURIComponent(code)}`;
-  return `<!doctype html><meta charset="utf-8"><title>Sign in</title><a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">Continue with Plex</a><p>Approve in the Plex tab that just opened. This page will continue automatically.</p><script>const state=${JSON.stringify(state)};let delay=10000;const started=Date.now();async function poll(){if(Date.now()-started>=600000){document.querySelector('p').textContent='Sign-in timed out. Reload this page to start again.';return}const r=await fetch('/auth/poll/'+encodeURIComponent(state),{method:'POST',headers:{'x-csrf-token':state}});if(r.status===429){document.querySelector('p').textContent='Plex is rate limiting sign-in. Wait a minute, then reload this page.';return}if(r.status===202){setTimeout(poll,10000);return}if(r.ok){location.href='/';return}delay=Math.min(delay*2,60000);document.querySelector('p').textContent=(await r.json()).error;setTimeout(poll,delay)}poll()</script>`;
+  return `<!doctype html><meta charset="utf-8"><title>Sign in</title><a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">Continue with Plex</a><p>Approve in the Plex tab that just opened. This page will continue automatically.</p><script>const state=${JSON.stringify(state)};let delay=10000;const started=Date.now();async function poll(){if(Date.now()-started>=600000){document.querySelector('p').textContent='Sign-in timed out. Reload this page to start again.';return}const r=await fetch('/auth/poll/'+encodeURIComponent(state),{method:'POST',headers:{'x-csrf-token':state}});if(r.status===429){document.querySelector('p').textContent='Plex is rate limiting sign-in. Wait a minute, then reload this page.';return}if(r.status===202){setTimeout(poll,10000);return}if(r.ok){location.href='/profiles';return}delay=Math.min(delay*2,60000);document.querySelector('p').textContent=(await r.json()).error;setTimeout(poll,delay)}poll()</script>`;
 }
 
 export type AppOptions = {
@@ -245,7 +245,7 @@ export function buildApp(options: AppOptions = {}): FastifyInstance {
       const user = responseJson<{ id?: string | number }>(await bodyOrError(userResponse));
       if (!user.id) return reply.code(502).send({ error: "Plex did not identify the signed-in account" });
       store.clearPendingPin(browserId);
-      await establish(reply, String(user.id), data.authToken);
+      await establish(reply, "", data.authToken);
       return reply.send({ status: "signed-in" });
     } catch (error) {
       if (error instanceof PlexHttpError && error.status === 429) return reply.code(429).send({ error: "Plex is rate limiting sign-in. Wait a minute, then reload." });
@@ -256,10 +256,11 @@ export function buildApp(options: AppOptions = {}): FastifyInstance {
     const session = await requireSession(req, reply); if (!session) return;
     try {
       const response = await plexCall(`${plexTv}/api/home/users`, { headers: { "X-Plex-Token": session.token, "X-Plex-Client-Identifier": CLIENT, Accept: "application/xml" } });
-      return reply.send(profileList(await bodyOrError(response)));
+      const profiles = profileList(await bodyOrError(response));
+      return reply.type("text/html").send(`<!doctype html><meta charset="utf-8"><title>Choose Plex profile</title><h1>Choose a Plex profile</h1><p id="error" role="status"></p><form id="select"><label>Profile <select name="userId" required>${profiles.map((p) => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.title)}${p.hasPin ? " (PIN protected)" : ""}</option>`).join("")}</select></label><input name="pin" type="password" autocomplete="off" placeholder="PIN (if required)"><button>Select profile</button></form><script>const csrf=${JSON.stringify(session.csrf)};document.querySelector('#select').onsubmit=async e=>{e.preventDefault();const r=await fetch('/profiles/select',{method:'POST',headers:{'content-type':'application/json','x-csrf-token':csrf},body:JSON.stringify({userId:e.target.userId.value,pin:e.target.pin.value})});if(r.ok)location.href='/';else document.querySelector('#error').textContent=(await r.json()).error}</script>`);
     } catch (error) { return sendPlexError(reply, error); }
   });
-  app.post<{ Body: { userId?: string; pin?: string } }>("/auth/switch", async (req, reply) => {
+  app.post<{ Body: { userId?: string; pin?: string } }>("/profiles/select", async (req, reply) => {
     const session = await requireCsrf(req, reply); if (!session) return;
     const userId = req.body?.userId;
     if (!userId) return reply.code(400).send({ error: "Profile ID is required" });
@@ -282,6 +283,7 @@ export function buildApp(options: AppOptions = {}): FastifyInstance {
   app.get("/", async (req, reply) => {
     const session = getSession(req);
     if (!session) return reply.code(302).redirect("/auth/start");
+    if (!session.profileId) return reply.code(302).redirect("/profiles");
     try {
       const response = await authedPlex(session, "/playlists");
       const playlists = playlistList(await bodyOrError(response)).filter((p) => p.ownerId === session.profileId);

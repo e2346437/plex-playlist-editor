@@ -17,8 +17,8 @@ async function accountSession(app: ReturnType<typeof buildApp>): Promise<{ cooki
   const state = /const state="([^"]+)"/.exec(started.body)![1]!;
   const signedIn = await app.inject({ method: "POST", url: `/auth/poll/${state}`, headers: { "x-csrf-token": state, cookie: pendingCookie } });
   const cookie = signedIn.headers["set-cookie"]!.split(";")[0]!;
-  const home = await app.inject({ method: "GET", url: "/", headers: { cookie } });
-  const csrf = /const csrf="([^"]+)"/.exec(home.body)![1]!;
+  const page = await app.inject({ method: "GET", url: "/profiles", headers: { cookie } });
+  const csrf = /const csrf="([^"]+)"/.exec(page.body)![1]!;
   return { cookie, csrf };
 }
 
@@ -43,9 +43,10 @@ describe("managed profile switch", () => {
     const app = buildApp({ dataDir: dir, appSecret: "profile-test-secret-over-32-characters-long", clientsBaseUrl: mock.url, plexTvBaseUrl: mock.url, plexBaseUrl: mock.url, fetcher: fetch });
     const session = await accountSession(app);
     const profiles = await app.inject({ method: "GET", url: "/profiles", headers: { cookie: session.cookie } });
-    expect(profiles.json()).toEqual([{ id, title: "Synthetic", hasPin: hasPassword === "1" }]);
+    expect(profiles.body).toContain(`value="${id}"`);
+    expect(profiles.body).toContain("Synthetic");
     const switched = await app.inject({
-      method: "POST", url: "/auth/switch",
+      method: "POST", url: "/profiles/select",
       headers: { cookie: session.cookie, "x-csrf-token": session.csrf, "content-type": "application/json" },
       payload: { userId: id, pin: suppliedPin },
     });

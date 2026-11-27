@@ -32,6 +32,7 @@ describe("normal Plex PIN sign-in", () => {
     expect(state).toBeTruthy();
     const poll = await app.inject({ method: "POST", url: `/auth/poll/${state}`, headers: { "x-csrf-token": state!, cookie } });
     expect(poll.statusCode).toBe(200);
+    expect(start.body).toContain("location.href='/profiles'");
     expect(poll.headers["set-cookie"]).toContain("HttpOnly; Secure; SameSite=Lax");
     const pollRequest = calls.find((call) => call.url.pathname === "/api/v2/pins/718")!;
     const jwt = pollRequest.url.searchParams.get("deviceJWT");

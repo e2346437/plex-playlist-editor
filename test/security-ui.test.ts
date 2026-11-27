@@ -45,8 +45,12 @@ async function loginCookie(app: ReturnType<typeof buildApp>): Promise<string> {
 }
 async function login(app: ReturnType<typeof buildApp>): Promise<{ cookie: string; csrf: string }> {
   const cookie = await loginCookie(app);
-  const html = await app.inject({ method: "GET", url: "/", headers: { cookie } });
-  return { cookie, csrf: /const csrf="([^"]+)"/.exec(html.body)![1]! };
+  const html = await app.inject({ method: "GET", url: "/profiles", headers: { cookie } });
+  const csrf = /const csrf="([^"]+)"/.exec(html.body)![1]!;
+  const switched = await app.inject({ method: "POST", url: "/profiles/select", headers: { cookie, "x-csrf-token": csrf }, payload: { userId: "profile", pin: "TEST-PIN" } });
+  const profileCookie = switched.headers["set-cookie"]!.split(";")[0]!;
+  const home = await app.inject({ url: "/", headers: { cookie: profileCookie } });
+  return { cookie: profileCookie, csrf: /const csrf="([^"]+)"/.exec(home.body)![1]! };
 }
 
 describe("security and error behavior", () => {
@@ -54,7 +58,7 @@ describe("security and error behavior", () => {
     const { app } = await fakePlex(), s = await login(app);
     const calls = [
       { method: "POST", url: "/playlists", payload: { title: "x" } },
-      { method: "POST", url: "/auth/switch", payload: { userId: "profile", pin: "PIN-SYNTHETIC" } },
+      { method: "POST", url: "/profiles/select", payload: { userId: "profile", pin: "PIN-SYNTHETIC" } },
       { method: "POST", url: "/playlists/playlist/tracks", payload: { trackUri: "synthetic://track" } },
       { method: "DELETE", url: "/playlists/playlist/tracks?itemId=item" },
       { method: "POST", url: "/playlists/playlist/reorder", payload: { itemIds: ["item"] } },
@@ -101,7 +105,7 @@ describe("security and error behavior", () => {
     const stream = new Writable({ write(chunk, _encoding, callback) { output += chunk.toString(); callback(); } });
     const { app } = await fakePlex({ logStream: stream }), s = await login(app);
     await app.inject({
-      method: "POST", url: "/auth/switch",
+      method: "POST", url: "/profiles/select",
       headers: { cookie: s.cookie, "x-csrf-token": s.csrf, "content-type": "application/json" },
       payload: { userId: "profile", pin: "PIN-DO-NOT-LOG-SYNTHETIC" },
     });

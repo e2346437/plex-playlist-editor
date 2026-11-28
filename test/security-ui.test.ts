@@ -18,11 +18,13 @@ async function fakePlex(overrides: { status?: number; logStream?: Writable; ttl?
     if (url.pathname === "/api/v2/pins" && init?.method === "POST") return Response.json({ id: 88, code: "CODE-ONLY-SYNTHETIC" });
     if (url.pathname === "/api/v2/pins/88") return Response.json({ authToken: "TOKEN-ONLY-SYNTHETIC" });
     if (url.pathname === "/api/v2/user") return Response.json({ id: "account" });
-    if (url.pathname === "/api/home/users") return new Response('<MediaContainer><User id="profile" title="Synthetic" hasPassword="1"/></MediaContainer>');
-    if (url.pathname.endsWith("/switch")) return new Response('<user authenticationToken="PROFILE-TOKEN-SYNTHETIC"/>', { status: 201 });
+    if (url.pathname === "/api/v2/home/users") return Response.json({ users: [{ id: 5, uuid: "synthetic-uuid-5", title: "Synthetic", protected: true }] });
+    if (url.pathname === "/api/v2/home/users/synthetic-uuid-5/switch") return Response.json({ authToken: "PROFILE-TOKEN-SYNTHETIC" }, { status: 201 });
+    if (url.pathname === "/identity") return Response.json({ MediaContainer: { machineIdentifier: "synthetic-machine" } });
+    if (url.pathname === "/api/v2/resources") return Response.json([{ name: "Synthetic PMS", clientIdentifier: "synthetic-machine", provides: "server", accessToken: "SERVER-TOKEN-SYNTHETIC" }]);
     if (url.pathname === "/playlists") {
       if (overrides.status && ++playlistReads > 1) return new Response('<MediaContainer message="Synthetic Plex error"/>', { status: overrides.status });
-      return new Response('<MediaContainer><Playlist ratingKey="playlist" title="Playlist" userId="profile"/></MediaContainer>');
+      return new Response('<MediaContainer><Playlist ratingKey="playlist" title="Playlist" userId="5"/></MediaContainer>');
     }
     return new Response("<MediaContainer/>");
   });
@@ -47,7 +49,7 @@ async function login(app: ReturnType<typeof buildApp>): Promise<{ cookie: string
   const cookie = await loginCookie(app);
   const html = await app.inject({ method: "GET", url: "/profiles", headers: { cookie } });
   const csrf = /const csrf="([^"]+)"/.exec(html.body)![1]!;
-  const switched = await app.inject({ method: "POST", url: "/profiles/select", headers: { cookie, "x-csrf-token": csrf }, payload: { userId: "profile", pin: "TEST-PIN" } });
+  const switched = await app.inject({ method: "POST", url: "/profiles/select", headers: { cookie, "x-csrf-token": csrf }, payload: { userId: "5", pin: "TEST-PIN" } });
   const profileCookie = switched.headers["set-cookie"]!.split(";")[0]!;
   const home = await app.inject({ url: "/", headers: { cookie: profileCookie } });
   return { cookie: profileCookie, csrf: /const csrf="([^"]+)"/.exec(home.body)![1]! };
@@ -58,7 +60,7 @@ describe("security and error behavior", () => {
     const { app } = await fakePlex(), s = await login(app);
     const calls = [
       { method: "POST", url: "/playlists", payload: { title: "x" } },
-      { method: "POST", url: "/profiles/select", payload: { userId: "profile", pin: "PIN-SYNTHETIC" } },
+      { method: "POST", url: "/profiles/select", payload: { userId: "5", pin: "PIN-SYNTHETIC" } },
       { method: "POST", url: "/playlists/playlist/tracks", payload: { trackUri: "synthetic://track" } },
       { method: "DELETE", url: "/playlists/playlist/tracks?itemId=item" },
       { method: "POST", url: "/playlists/playlist/reorder", payload: { itemIds: ["item"] } },
@@ -107,11 +109,12 @@ describe("security and error behavior", () => {
     await app.inject({
       method: "POST", url: "/profiles/select",
       headers: { cookie: s.cookie, "x-csrf-token": s.csrf, "content-type": "application/json" },
-      payload: { userId: "profile", pin: "PIN-DO-NOT-LOG-SYNTHETIC" },
+      payload: { userId: "5", pin: "PIN-DO-NOT-LOG-SYNTHETIC" },
     });
     await app.close();
     expect(output).not.toContain("TOKEN-ONLY-SYNTHETIC");
     expect(output).not.toContain("PROFILE-TOKEN-SYNTHETIC");
+    expect(output).not.toContain("SERVER-TOKEN-SYNTHETIC");
     expect(output).not.toContain("PIN-DO-NOT-LOG-SYNTHETIC");
     expect(output).not.toContain("x-plex-token");
   });

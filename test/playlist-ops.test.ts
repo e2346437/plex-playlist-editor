@@ -18,17 +18,18 @@ async function fixture(playlistsXml?: string) {
     if (url.pathname === "/api/v2/pins" && method === "POST") return Response.json({ id: 55, code: "SYNTH-CODE" });
     if (url.pathname === "/api/v2/pins/55") return Response.json({ authToken: "account-token" });
     if (url.pathname === "/api/v2/user") return Response.json({ id: "account" });
-    if (url.pathname === "/api/home/users") return new Response('<MediaContainer><User id="profile-a" title="A" hasPassword="0"/><User id="profile-b" title="B" hasPassword="0"/></MediaContainer>');
-    if (url.pathname.endsWith("/switch")) {
-      const id = url.pathname.includes("profile-a") ? "profile-a" : "profile-b";
-      return new Response(`<user authenticationToken="token-${id}"/>`, { status: 201 });
+    if (url.pathname === "/api/v2/home/users") return Response.json({ users: [{ id: 101, uuid: "synthetic-uuid-101", title: "A", protected: false }, { id: 102, uuid: "synthetic-uuid-102", title: "B", protected: false }] });
+    if (url.pathname.startsWith("/api/v2/home/users/") && url.pathname.endsWith("/switch")) {
+      const id = url.pathname.includes("synthetic-uuid-101") ? "101" : "102";
+      return Response.json({ authToken: `token-${id}` }, { status: 201 });
     }
-    if (url.pathname === "/playlists" && method === "GET") return new Response(playlistsXml ?? '<MediaContainer><Playlist ratingKey="playlist-a" title="A list" userId="profile-a"/><Playlist ratingKey="playlist-b" title="B list" userId="profile-b"/></MediaContainer>');
+    if (url.pathname === "/playlists" && method === "GET") return new Response(playlistsXml ?? '<MediaContainer><Playlist ratingKey="playlist-a" title="A list" userId="101"/><Playlist ratingKey="playlist-b" title="B list" userId="102"/></MediaContainer>');
     if (url.pathname === "/playlists" && method === "POST") {
       writes.push({ method, path: url.pathname, search: url.search, token });
-      return new Response('<MediaContainer><Playlist ratingKey="new-list" title="New list" userId="profile-a"/></MediaContainer>');
+      return new Response('<MediaContainer><Playlist ratingKey="new-list" title="New list" userId="101"/></MediaContainer>');
     }
     if (url.pathname === "/identity") return new Response('<MediaContainer machineIdentifier="synthetic-server-id"/>');
+    if (url.pathname === "/api/v2/resources") return Response.json([{ name: "Synthetic PMS", clientIdentifier: "synthetic-server-id", provides: "server,player", accessToken: `server-token-for-${token}` }]);
     if (url.pathname === "/library/sections") return new Response('<MediaContainer><Directory key="/library/sections/music-1" type="artist" title="Synthetic Music"/></MediaContainer>');
     if (url.pathname.startsWith("/playlists/") && method !== "GET") {
       writes.push({ method, path: url.pathname, search: url.search, token });
@@ -57,11 +58,12 @@ async function session(app: ReturnType<typeof buildApp>, profileId: string): Pro
 describe("PMS playlist endpoints with server-side ownership checks", () => {
   it("lists and creates playlists, adds/removes/reorders items, and denies another profile before writing", async () => {
     const { app, writes } = await fixture();
-    const a = await session(app, "profile-a"), b = await session(app, "profile-b");
+    const a = await session(app, "101"), b = await session(app, "102");
     const list = await app.inject({ method: "GET", url: "/playlists", headers: { cookie: a.cookie } });
-    expect(list.json()).toEqual([{ id: "playlist-a", title: "A list", ownerId: "profile-a" }]);
+    expect(list.json()).toEqual([{ id: "playlist-a", title: "A list", ownerId: "101" }]);
     const created = await app.inject({ method: "POST", url: "/playlists", headers: { cookie: a.cookie, "x-csrf-token": a.csrf, "content-type": "application/json" }, payload: { title: "New list" } });
     expect(created.statusCode).toBe(201);
+    expect(writes.at(-1)?.token).toBe("server-token-for-token-101");
     expect(writes.at(-1)?.search).toContain("title=New%20list");
     expect(writes.at(-1)?.search).toContain("server%3A%2F%2Fsynthetic-server-id%2Fcom.plexapp.plugins.library%2Flibrary%2Fsections%2Fmusic-1");
     const add = await app.inject({ method: "POST", url: "/playlists/playlist-a/tracks", headers: { cookie: a.cookie, "x-csrf-token": a.csrf, "content-type": "application/json" }, payload: { trackUri: "library://synthetic/track/1" } });
@@ -81,10 +83,10 @@ describe("PMS playlist endpoints with server-side ownership checks", () => {
     await app.close();
   });
   it("excludes a playlist with no userId attribute and rejects writes to it", async () => {
-    const { app, writes } = await fixture('<MediaContainer><Playlist ratingKey="playlist-a" title="A list" userId="profile-a"/><Playlist ratingKey="orphan" title="Orphan list"/></MediaContainer>');
-    const a = await session(app, "profile-a");
+    const { app, writes } = await fixture('<MediaContainer><Playlist ratingKey="playlist-a" title="A list" userId="101"/><Playlist ratingKey="orphan" title="Orphan list"/></MediaContainer>');
+    const a = await session(app, "101");
     const list = await app.inject({ method: "GET", url: "/playlists", headers: { cookie: a.cookie } });
-    expect(list.json()).toEqual([{ id: "playlist-a", title: "A list", ownerId: "profile-a" }]);
+    expect(list.json()).toEqual([{ id: "playlist-a", title: "A list", ownerId: "101" }]);
     const writeCount = writes.length;
     const write = await app.inject({ method: "POST", url: "/playlists/orphan/tracks", headers: { cookie: a.cookie, "x-csrf-token": a.csrf, "content-type": "application/json" }, payload: { trackUri: "library://synthetic/track/1" } });
     expect(write.statusCode).toBe(404);

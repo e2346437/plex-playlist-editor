@@ -21,8 +21,10 @@ describe("server-rendered mutation forms", () => {
       if (url.pathname === "/api/v2/pins" && init?.method === "POST") return Response.json({ id: 91, code: "UI-SYNTH-CODE" });
       if (url.pathname === "/api/v2/pins/91") return Response.json({ authToken: "UI-SYNTH-TOKEN" });
       if (url.pathname === "/api/v2/user") return Response.json({ id: "ui-account" });
-      if (url.pathname === "/api/home/users") return new Response('<MediaContainer><User id="ui-profile" title="UI Profile" hasPassword="0"/></MediaContainer>');
-      if (url.pathname.endsWith("/ui-profile/switch")) return new Response('<user authenticationToken="ui-profile-token"/>', { status: 201 });
+      if (url.pathname === "/api/v2/home/users") return Response.json({ users: [{ id: 7, uuid: "synthetic-uuid-ui", title: "UI Profile", protected: false }] });
+      if (url.pathname === "/api/v2/home/users/synthetic-uuid-ui/switch") return Response.json({ authToken: "ui-profile-token" }, { status: 201 });
+      if (url.pathname === "/identity") return Response.json({ MediaContainer: { machineIdentifier: "synthetic-machine" } });
+      if (url.pathname === "/api/v2/resources") return Response.json([{ name: "Synthetic PMS", clientIdentifier: "synthetic-machine", provides: "server", accessToken: "ui-server-token" }]);
       if (url.pathname === "/playlists") return new Response("<MediaContainer/>");
       return new Response("missing", { status: 404 });
     });
@@ -38,20 +40,24 @@ describe("server-rendered mutation forms", () => {
     const cookie = signIn.headers["set-cookie"]!.split(";")[0]!;
     const profilePage = await app.inject({ method: "GET", url: "/profiles", headers: { cookie } });
     const csrf = /const csrf="([^"]+)"/.exec(profilePage.body)![1]!;
-    const selected = await app.inject({ method: "POST", url: "/profiles/select", headers: { cookie, "x-csrf-token": csrf, "content-type": "application/json" }, payload: { userId: "ui-profile" } });
+    const selected = await app.inject({ method: "POST", url: "/profiles/select", headers: { cookie, "x-csrf-token": csrf, "content-type": "application/json" }, payload: { userId: "7" } });
     expect(selected.statusCode).toBe(302);
     const page = await app.inject({ method: "GET", url: "/", headers: { cookie: selected.headers["set-cookie"]!.split(";")[0]! } });
 
     const pageCsrf = /const csrf="([^"]+)"/.exec(page.body)![1]!;
     expect(page.body).toContain(`const csrf="${pageCsrf}"`);
-    expect(page.body).toContain("'x-csrf-token':csrf");
-    for (const form of ["#create", "#switch", "#add", "#remove", "#reorder"]) expect(page.body).toContain(`document.querySelector('${form}')`);
-    expect(page.body).toContain("document.querySelectorAll('[data-id]')");
-    expect(page.body).toContain("send('/playlists','POST'");
-    expect(page.body).toContain("'/tracks','POST'");
-    expect(page.body).toContain("'/tracks?itemId='");
-    expect(page.body).toContain("'/reorder','POST'");
-    expect(page.body).toContain("option.textContent=u.title");
+    // The card-based main screen (src/ui/main-page.ts): every mutation goes through helpers that send the CSRF header.
+    expect(page.body).toContain('const profileId="7"');
+    expect(page.body).toContain('var init={method:method,headers:{"x-csrf-token":csrf}}');
+    for (const call of ['api("POST","/playlists"', 'api("DELETE","/playlists/"', '"/items",', '"/move",', '"/items/"+encodeURIComponent(it.itemId)'])
+      expect(page.body).toContain(call);
+    // Switch profile: the list comes from /profiles?format=json, and the choice posts JSON {userId, pin} with the CSRF header.
+    expect(page.body).toContain('fetch("/profiles?format=json")');
+    expect(page.body).toContain('fetch("/profiles/select",{method:"POST",redirect:"manual",headers:{"content-type":"application/json","x-csrf-token":csrf}');
+    expect(page.body).toContain('{userId:String(p.id),pin:pin}');
+    expect(page.body).not.toContain("/auth/switch");
+    // The JSON API behind the page is registered and needs a session.
+    expect((await app.inject({ url: "/api/library/albums" })).statusCode).toBe(401);
     await app.close();
   });
 });

@@ -26,7 +26,8 @@ describe("normal Plex PIN sign-in", () => {
     const app = buildApp({ dataDir, appSecret: "synthetic-secret-longer-than-32-characters", clientsBaseUrl: mock.url, plexTvBaseUrl: mock.url, fetcher: fetch });
     const start = await app.inject({ method: "GET", url: "/auth/start" });
     expect(start.statusCode).toBe(200);
-    expect(start.body).toContain("https://app.plex.tv/auth#?clientID=plex-playlist-editor-v1&amp;code=SYNTHETIC-CODE");
+    expect(start.body).toMatch(/https:\/\/app\.plex\.tv\/auth#\?clientID=plex-playlist-editor-[0-9a-f-]{36}&amp;code=SYNTHETIC-CODE/);
+    expect(start.body).not.toContain("plex-playlist-editor-v1");
     const cookie = start.headers["set-cookie"]!.split(";")[0]!;
     const state = /const state="([^"]+)"/.exec(start.body)?.[1];
     expect(state).toBeTruthy();

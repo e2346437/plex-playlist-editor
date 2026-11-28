@@ -24,7 +24,7 @@ async function fakePlex(overrides: { status?: number; logStream?: Writable; ttl?
     if (url.pathname === "/api/v2/resources") return Response.json([{ name: "Synthetic PMS", clientIdentifier: "synthetic-machine", provides: "server", accessToken: "SERVER-TOKEN-SYNTHETIC" }]);
     if (url.pathname === "/playlists") {
       if (overrides.status && ++playlistReads > 1) return new Response('<MediaContainer message="Synthetic Plex error"/>', { status: overrides.status });
-      return new Response('<MediaContainer><Playlist ratingKey="playlist" title="Playlist" userId="5"/></MediaContainer>');
+      return new Response('<MediaContainer><Playlist ratingKey="playlist" title="Playlist" playlistType="audio"/></MediaContainer>');
     }
     return new Response("<MediaContainer/>");
   });

@@ -168,10 +168,12 @@ function playlistList(xml: string): PlaylistRecord[] {
   return [...xml.matchAll(/<Playlist\b([^>]*)\/?>/gi)].flatMap((match) => {
     const attrs = match[1]!, id = attribute(attrs, "ratingKey"), title = attribute(attrs, "title");
     if (!id || !title) return [];
-    return [{ id, title, ownerId: attribute(attrs, "userId") }];
+    return [{ id, title, ownerId: attribute(attrs, "userId"), type: attribute(attrs, "playlistType"), smart: attribute(attrs, "smart") === "1" }];
   });
 }
-type PlaylistRecord = { id: string; title: string; ownerId: string | undefined };
+type PlaylistRecord = { id: string; title: string; ownerId: string | undefined; type: string | undefined; smart: boolean };
+const publicPlaylist = ({ id, title, smart }: PlaylistRecord) => ({ id, title, smart });
+const SMART_MESSAGE = "Smart playlists can't be edited here.";
 function escapeHtml(value: string): string {
   return value.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
 }
@@ -293,10 +295,21 @@ export function buildApp(options: AppOptions = {}): FastifyInstance {
     if (typeof match.accessToken !== "string" || !match.accessToken) return fallback("no_access_token");
     return match.accessToken;
   }
-  async function ownPlaylist(session: Session, id: string): Promise<boolean> {
-    const response = await authedPlex(session, "/playlists");
-    const all = playlistList(await bodyOrError(response));
-    return all.some((playlist) => playlist.id === id && playlist.ownerId === session.profileId);
+  // Plex returns only the calling token's playlists, and (for a profile token) without a userId attribute, so
+  // appearing in this list is what makes a playlist the session's. A userId that is present must still match.
+  async function sessionPlaylists(session: Session): Promise<PlaylistRecord[]> {
+    const response = await authedPlex(session, "/playlists?playlistType=audio");
+    return playlistList(await bodyOrError(response)).filter((p) => p.type === "audio" && (p.ownerId === undefined || p.ownerId === session.profileId));
+  }
+  async function ownPlaylist(session: Session, id: string): Promise<PlaylistRecord | undefined> {
+    return (await sessionPlaylists(session)).find((playlist) => playlist.id === id);
+  }
+  // For routes that change a playlist: answers 404 or 400 itself and returns false when the edit must not go ahead.
+  async function editablePlaylist(session: Session, id: string, reply: FastifyReply): Promise<boolean> {
+    const playlist = await ownPlaylist(session, id);
+    if (!playlist) { await reply.code(404).send({ error: "Playlist not found" }); return false; }
+    if (playlist.smart) { await reply.code(400).send({ error: SMART_MESSAGE }); return false; }
+    return true;
   }
   async function musicPlaylistUri(session: Session): Promise<string> {
     const identityResponse = await authedPlex(session, "/identity");
@@ -429,16 +442,14 @@ export function buildApp(options: AppOptions = {}): FastifyInstance {
     if (!session) return reply.code(302).redirect("/auth/start");
     if (!session.profileId) return reply.code(302).redirect("/profiles");
     try {
-      const response = await authedPlex(session, "/playlists");
-      const playlists = playlistList(await bodyOrError(response)).filter((p) => p.ownerId === session.profileId);
+      const playlists = await sessionPlaylists(session);
       return reply.type("text/html").send(renderMainPage({ csrf: session.csrf, profileId: session.profileId, playlists: playlists.map(({ id, title }) => ({ id, title })) }));
     } catch (error) { return sendPlexError(reply, error, session, "/auth/start"); }
   });
   app.get("/playlists", async (req, reply) => {
     const session = await requireSession(req, reply); if (!session) return;
     try {
-      const response = await authedPlex(session, "/playlists");
-      return playlistList(await bodyOrError(response)).filter((p) => p.ownerId === session.profileId);
+      return (await sessionPlaylists(session)).map(publicPlaylist);
     } catch (error) { return sendPlexError(reply, error, session); }
   });
   app.addHook("preHandler", async (req, reply) => {
@@ -453,14 +464,14 @@ export function buildApp(options: AppOptions = {}): FastifyInstance {
     try {
       const uri = await musicPlaylistUri(session);
       const response = await authedPlex(session, `/playlists?type=audio&title=${encodeURIComponent(title)}&smart=0&uri=${encodeURIComponent(uri)}`, "POST");
-      return reply.code(201).send(playlistList(await bodyOrError(response)));
+      return reply.code(201).send(playlistList(await bodyOrError(response)).map(publicPlaylist));
     } catch (error) { return sendPlexError(reply, error, session); }
   });
   app.post<{ Params: { id: string }; Body: { trackUri?: string } }>("/playlists/:id/tracks", async (req, reply) => {
     const session = getSession(req); if (!session) return reply.code(401).send({ error: "Sign in required" });
     if (!req.body?.trackUri) return reply.code(400).send({ error: "Track URI is required" });
     try {
-      if (!await ownPlaylist(session, req.params.id)) return reply.code(404).send({ error: "Playlist not found" });
+      if (!await editablePlaylist(session, req.params.id, reply)) return;
       const response = await authedPlex(session, `/playlists/${encodeURIComponent(req.params.id)}/items?uri=${encodeURIComponent(req.body.trackUri)}`, "PUT");
       await bodyOrError(response); return reply.send({ status: "ok" });
     } catch (error) { return sendPlexError(reply, error, session); }
@@ -469,7 +480,7 @@ export function buildApp(options: AppOptions = {}): FastifyInstance {
     const session = getSession(req); if (!session) return reply.code(401).send({ error: "Sign in required" });
     if (!req.query.itemId) return reply.code(400).send({ error: "Playlist item ID is required" });
     try {
-      if (!await ownPlaylist(session, req.params.id)) return reply.code(404).send({ error: "Playlist not found" });
+      if (!await editablePlaylist(session, req.params.id, reply)) return;
       const response = await authedPlex(session, `/playlists/${encodeURIComponent(req.params.id)}/items/${encodeURIComponent(req.query.itemId)}`, "DELETE");
       await bodyOrError(response); return reply.send({ status: "ok" });
     } catch (error) { return sendPlexError(reply, error, session); }
@@ -478,7 +489,7 @@ export function buildApp(options: AppOptions = {}): FastifyInstance {
     const session = getSession(req); if (!session) return reply.code(401).send({ error: "Sign in required" });
     if (!Array.isArray(req.body?.itemIds) || req.body.itemIds.length === 0) return reply.code(400).send({ error: "Playlist item order is required" });
     try {
-      if (!await ownPlaylist(session, req.params.id)) return reply.code(404).send({ error: "Playlist not found" });
+      if (!await editablePlaylist(session, req.params.id, reply)) return;
       const query = req.body.itemIds.map((id, i) => `playlistItems[${i}]=${encodeURIComponent(id)}`).join("&");
       const response = await authedPlex(session, `/playlists/${encodeURIComponent(req.params.id)}/items?${query}`, "PUT");
       await bodyOrError(response); return reply.send({ status: "ok" });
@@ -487,7 +498,7 @@ export function buildApp(options: AppOptions = {}): FastifyInstance {
   app.delete<{ Params: { id: string } }>("/playlists/:id", async (req, reply) => {
     const session = getSession(req); if (!session) return reply.code(401).send({ error: "Sign in required" });
     try {
-      if (!await ownPlaylist(session, req.params.id)) return reply.code(404).send({ error: "Playlist not found" });
+      if (!await editablePlaylist(session, req.params.id, reply)) return;
       const response = await authedPlex(session, `/playlists/${encodeURIComponent(req.params.id)}`, "DELETE");
       await bodyOrError(response);
       return reply.send({ status: "ok" });

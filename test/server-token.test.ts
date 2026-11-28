@@ -43,7 +43,7 @@ async function fixture(options: Options = {}) {
     if (url.pathname === "/api/v2/resources") return options.resources?.() ?? goodResources();
     if (url.pathname === "/playlists") {
       playlistTokens.push(headers.get("x-plex-token") ?? "");
-      return state.pmsStatus === 200 ? new Response('<MediaContainer><Playlist ratingKey="p1" title="Mine" userId="7"/></MediaContainer>') : new Response("synthetic", { status: state.pmsStatus });
+      return state.pmsStatus === 200 ? new Response('<MediaContainer><Playlist ratingKey="p1" title="Mine" playlistType="audio"/></MediaContainer>') : new Response("synthetic", { status: state.pmsStatus });
     }
     return new Response("missing", { status: 404 });
   });

@@ -26,7 +26,9 @@ async function fixture() {
     if (/^\/playlists\/77\/items\/\d+\/move$/.test(url.pathname)) return new Response("<MediaContainer/>");
     if (/^\/playlists\/77\/items\/\d+$/.test(url.pathname) && method === "DELETE") { const id = url.pathname.split("/").pop(); items = items.filter((i) => i[0] !== id); return new Response("<MediaContainer/>"); }
     if (url.pathname === "/library/sections/7/albums") return new Response('<MediaContainer totalSize="130"><Directory type="album" ratingKey="900" title="Synthetic &amp; Album" parentTitle="Synthetic Band" year="2020" leafCount="9" thumb="/library/metadata/900/thumb/1"/></MediaContainer>');
-    if (url.pathname === "/library/metadata/900/allLeaves") return new Response(ITEMS([["", "501"], ["", "502"]]).replace(/ playlistItemID=""/g, ""));
+    // A real server answers allLeaves with an empty container for albums; only /children carries the tracks.
+    if (url.pathname === "/library/metadata/900/allLeaves") return new Response('<MediaContainer size="0"/>');
+    if (url.pathname === "/library/metadata/900/children") return new Response(ITEMS([["", "501"], ["", "502"]]).replace(/ playlistItemID=""/g, ""));
     if (url.pathname === "/hubs/search") return new Response('<MediaContainer><Hub type="track"><Track ratingKey="501" title="Found Song" grandparentTitle="Synthetic Band" parentTitle="Synthetic Album" duration="1000"/></Hub><Hub type="album"><Directory ratingKey="900" type="album" title="Synthetic Album"/></Hub></MediaContainer>');
     if (url.pathname === "/photo/:/transcode") return new Response(new Uint8Array([1, 2, 3]), { headers: { "content-type": "image/jpeg" } });
     return new Response("missing", { status: 404 });
@@ -39,7 +41,7 @@ async function fixture() {
     async requireCsrf(req: FastifyRequest, reply: FastifyReply) { if (req.headers.cookie !== "ok") { await reply.code(401).send({ error: "Sign in required" }); return; } if (req.headers["x-csrf-token"] !== session.csrf) { await reply.code(403).send({ error: "Invalid CSRF token" }); return; } return session; },
     plex: (s, path, method = "GET", headers = {}) => fetch(`${mock.url}${path}`, { method, headers: { "X-Plex-Token": s.token, ...headers } }),
     async bodyOrError(r) { const b = await r.text(); if (!r.ok) throw new Error(`Plex ${r.status}`); return b; },
-    async ownPlaylist(_s, id) { return id === "77"; },
+    async ownPlaylist(_s, id) { return id === "77" ? { smart: false } : id === "78" ? { smart: true } : undefined; },
     async sendPlexError(reply, error, _req) { return reply.code(502).send({ error: error instanceof Error ? error.message : "error" }); },
   });
   const h = { cookie: "ok", "x-csrf-token": "synthetic-csrf" };
@@ -60,6 +62,16 @@ describe("library parsing", () => {
 });
 
 describe("main screen JSON routes", () => {
+  it("refuses item changes on a smart playlist with 400 and sends nothing to Plex", async () => {
+    const { app, h, writes } = await fixture();
+    const smart = { error: "Smart playlists can't be edited here." };
+    for (const res of [
+      await app.inject({ method: "POST", url: "/api/playlists/78/items", headers: h, payload: { trackId: "600" } }),
+      await app.inject({ method: "DELETE", url: "/api/playlists/78/items/11", headers: h }),
+      await app.inject({ method: "POST", url: "/api/playlists/78/move", headers: h, payload: { itemId: "11" } }),
+    ]) { expect(res.statusCode).toBe(400); expect(res.json()).toEqual(smart); }
+    expect(writes()).toEqual([]);
+  });
   it("lists playlist items and refuses playlists the profile does not own", async () => {
     const { app, h, writes } = await fixture();
     const list = await app.inject({ url: "/api/playlists/77/items", headers: h });
@@ -121,6 +133,8 @@ describe("main screen JSON routes", () => {
     const albumCall = calls.find((c) => c.path === "/library/sections/7/albums")!;
     expect([albumCall.headers.get("X-Plex-Container-Start"), albumCall.headers.get("X-Plex-Container-Size")]).toEqual(["60", "60"]);
     expect((await app.inject({ url: "/api/library/albums/900/tracks", headers: h })).json()).toHaveLength(2);
+    expect(calls.some((c) => c.path === "/library/metadata/900/children")).toBe(true);
+    expect(calls.some((c) => c.path.endsWith("/allLeaves"))).toBe(false);
     const found = await app.inject({ url: "/api/library/search?q=found", headers: h });
     expect(found.json()).toEqual([expect.objectContaining({ trackId: "501", title: "Found Song" })]);
     expect(calls.find((c) => c.path === "/hubs/search")!.search.get("sectionId")).toBe("7");

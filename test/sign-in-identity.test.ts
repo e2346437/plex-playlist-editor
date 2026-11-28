@@ -33,7 +33,7 @@ async function fixture(dataDir = tempDir()) {
     if (url.pathname === "/identity") return Response.json({ MediaContainer: { machineIdentifier: "synthetic-machine" } });
     if (url.pathname === "/api/v2/resources") return Response.json([{ name: "Synthetic PMS", clientIdentifier: "synthetic-machine", provides: "server", accessToken: "synthetic-server-token" }]);
     if (url.pathname === "/api/v2/home/users/synthetic-uuid-7/switch") return Response.json({ authToken: "synthetic-profile-token" }, { status: 201 });
-    if (url.pathname === "/playlists") return state.pmsStatus === 200 ? new Response('<MediaContainer><Playlist ratingKey="p1" title="Mine" userId="7"/></MediaContainer>') : new Response("synthetic", { status: state.pmsStatus });
+    if (url.pathname === "/playlists") return state.pmsStatus === 200 ? new Response('<MediaContainer><Playlist ratingKey="p1" title="Mine" playlistType="audio"/></MediaContainer>') : new Response("synthetic", { status: state.pmsStatus });
     return new Response("missing", { status: 404 });
   });
   mocks.push(mock);

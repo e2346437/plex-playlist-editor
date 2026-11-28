@@ -5,7 +5,7 @@
 //   DELETE /playlists/{id}/items/{playlistItemID}     remove an item
 //   PUT    /playlists/{id}/items/{playlistItemID}/move[?after=playlistItemID]   no `after` = move to the start
 //   GET    /library/sections/{id}/albums              albums in a music section (paged with X-Plex-Container-*)
-//   GET    /library/metadata/{id}/allLeaves           tracks of an album
+//   GET    /library/metadata/{id}/children            tracks of an album (allLeaves comes back empty for albums on a real server)
 //   GET    /hubs/search?query=&sectionId=&limit=      search, results grouped in hubs
 //   GET    /photo/:/transcode?url=&width=&height=     resized artwork
 // The item URI format (server://{machineIdentifier}/com.plexapp.plugins.library/library/metadata/{ratingKey})
@@ -18,7 +18,8 @@ export type LibraryDeps<S extends UiSession> = {
   requireCsrf(req: FastifyRequest, reply: FastifyReply): Promise<S | undefined>;
   plex(session: S, path: string, method?: string, headers?: Record<string, string>): Promise<Response>;
   bodyOrError(response: Response): Promise<string>;
-  ownPlaylist(session: S, id: string): Promise<boolean>;
+  // Resolves to the playlist when it belongs to the session, so callers can also see whether it is a smart playlist.
+  ownPlaylist(session: S, id: string): Promise<{ smart: boolean } | undefined>;
   // req lets the server find the session, so a 401 from Plex can end it.
   sendPlexError(reply: FastifyReply, error: unknown, req: FastifyRequest): Promise<unknown>;
 };
@@ -108,7 +109,10 @@ export function registerLibraryRoutes<S extends UiSession>(app: FastifyInstance,
   async function owned(req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply, csrf: boolean): Promise<S | undefined> {
     const session = csrf ? await deps.requireCsrf(req, reply) : await deps.requireSession(req, reply);
     if (!session) return;
-    if (!ID.test(req.params.id) || !await deps.ownPlaylist(session, req.params.id)) { await reply.code(404).send({ error: "Playlist not found" }); return; }
+    const playlist = ID.test(req.params.id) ? await deps.ownPlaylist(session, req.params.id) : undefined;
+    if (!playlist) { await reply.code(404).send({ error: "Playlist not found" }); return; }
+    // csrf is only required on routes that change the playlist, and smart playlists can't be changed item by item.
+    if (csrf && playlist.smart) { await reply.code(400).send({ error: "Smart playlists can't be edited here." }); return; }
     return session;
   }
 
@@ -177,7 +181,7 @@ export function registerLibraryRoutes<S extends UiSession>(app: FastifyInstance,
   app.get<{ Params: { albumId: string } }>("/api/library/albums/:albumId/tracks", async (req, reply) => {
     const s = await deps.requireSession(req, reply); if (!s) return;
     if (!ID.test(req.params.albumId)) return reply.code(404).send({ error: "Album not found" });
-    try { return parseTracks(await deps.bodyOrError(await deps.plex(s, `/library/metadata/${req.params.albumId}/allLeaves`))); }
+    try { return parseTracks(await deps.bodyOrError(await deps.plex(s, `/library/metadata/${req.params.albumId}/children`))); }
     catch (error) { return deps.sendPlexError(reply, error, req); }
   });
 

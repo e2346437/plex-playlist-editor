@@ -644,9 +644,11 @@ export function buildApp(options: AppOptions = {}): FastifyInstance {
   });
   // Copy every song of one of the profile's playlists (smart ones included) onto the end of another dumb playlist,
   // or into a new playlist. Plex takes comma-separated ratingKeys in one item uri, so songs go in batches.
-  app.post<{ Params: { id: string }; Body: { targetId?: unknown; title?: unknown } }>("/api/playlists/:id/copy", async (req, reply) => {
+  app.post<{ Params: { id: string }; Body: { targetId?: unknown; title?: unknown; itemIds?: unknown } }>("/api/playlists/:id/copy", async (req, reply) => {
     const session = await requireCsrf(req, reply); if (!session) return;
-    const { targetId, title } = req.body ?? {};
+    const { targetId, title, itemIds } = req.body ?? {};
+    // itemIds (playlist item ids, as shown on the cards) copies just those songs, in playlist order; absent means all of them.
+    if (itemIds !== undefined && (!Array.isArray(itemIds) || itemIds.length === 0 || itemIds.length > 5000 || !itemIds.every((i) => typeof i === "string" && /^\d+$/.test(i)))) return reply.code(400).send({ error: "Choose at least one song to copy." });
     const newTitle = typeof title === "string" ? title.trim().slice(0, 80) : "";
     if ((typeof targetId === "string") === (newTitle !== "")) return reply.code(400).send({ error: "Choose a playlist to copy into, or name a new one." });
     if (targetId !== undefined && (typeof targetId !== "string" || !/^\d+$/.test(targetId))) return reply.code(400).send({ error: "Choose a playlist to copy into, or name a new one." });
@@ -660,7 +662,8 @@ export function buildApp(options: AppOptions = {}): FastifyInstance {
         if (!target) return reply.code(404).send({ error: "Playlist not found" });
         if (target.smart) return reply.code(400).send({ error: SMART_MESSAGE });
       }
-      const tracks = parseTracks(await bodyOrError(await authedPlex(session, `/playlists/${encodeURIComponent(source.id)}/items`)));
+      let tracks = parseTracks(await bodyOrError(await authedPlex(session, `/playlists/${encodeURIComponent(source.id)}/items`)));
+      if (Array.isArray(itemIds)) { const want = new Set<string>(itemIds as string[]); tracks = tracks.filter((t) => t.itemId !== undefined && want.has(t.itemId)); if (tracks.length === 0) return reply.code(400).send({ error: "Those songs aren't in this playlist any more." }); }
       const sectionUri = await musicPlaylistUri(session);
       const itemBase = `${/^server:\/\/[^/]+\/com\.plexapp\.plugins\.library/.exec(sectionUri)?.[0] ?? ""}/library/metadata/`;
       const batches: string[][] = [];

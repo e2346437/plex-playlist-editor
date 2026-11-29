@@ -110,6 +110,16 @@ describe("copy a playlist", () => {
     expect(f.writes[2]!.search.get("uri")!.split("/").pop()!.split(",")).toHaveLength(20);
     await f.app.close();
   });
+  it("copies only the selected songs, in playlist order", async () => {
+    const f = await fixture(5);
+    const r = await f.app.inject(copy(f, "10", { targetId: "20", itemIds: ["4", "2"] }));
+    expect(r.json()).toMatchObject({ copied: 2 });
+    expect(f.writes[0]!.search.get("uri")).toBe("server://synthetic-server-id/com.plexapp.plugins.library/library/metadata/1001,1003");
+    const n = f.writes.length;
+    for (const itemIds of [[], ["abc"], "1", ["99"]]) expect((await f.app.inject(copy(f, "10", { targetId: "20", itemIds }))).statusCode).toBe(400);
+    expect(f.writes).toHaveLength(n);
+    await f.app.close();
+  });
   it("lets a smart playlist be the source but never the destination", async () => {
     const f = await fixture();
     expect((await f.app.inject(copy(f, "30", { targetId: "20" }))).statusCode).toBe(200);

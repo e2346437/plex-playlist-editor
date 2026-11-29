@@ -179,3 +179,25 @@ describe("music section and album search", () => {
     await app.close();
   });
 });
+
+describe("remove several songs", () => {
+  it("deletes each selected item once and returns the fresh list", async () => {
+    const { app, h, writes } = await fixture();
+    const r = await app.inject({ method: "POST", url: "/api/playlists/77/remove", headers: h, payload: { itemIds: ["11", "13", "11"] } });
+    expect(r.statusCode).toBe(200);
+    expect((r.json() as Array<{ itemId: string }>).map((t) => t.itemId)).toEqual(["12"]);
+    expect(writes().map((w) => `${w.method} ${w.path}`)).toEqual(["DELETE /playlists/77/items/11", "DELETE /playlists/77/items/13"]);
+    await app.close();
+  });
+  it("refuses bad ids, smart playlists, other playlists and missing CSRF without writing", async () => {
+    const { app, h, writes } = await fixture();
+    const send = (id: string, itemIds: unknown, headers = h) => app.inject({ method: "POST", url: `/api/playlists/${id}/remove`, headers, payload: { itemIds } as object });
+    expect((await send("77", [])).statusCode).toBe(400);
+    expect((await send("77", ["x"])).statusCode).toBe(400);
+    expect((await send("78", ["11"])).statusCode).toBe(400);
+    expect((await send("5", ["11"])).statusCode).toBe(404);
+    expect((await send("77", ["11"], { cookie: "ok" } as typeof h)).statusCode).toBe(403);
+    expect(writes()).toHaveLength(0);
+    await app.close();
+  });
+});

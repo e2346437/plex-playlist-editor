@@ -164,6 +164,17 @@ export function registerLibraryRoutes<S extends UiSession>(app: FastifyInstance,
     } catch (error) { return deps.sendPlexError(reply, error, req); }
   });
 
+  // Remove several items at once (the select-and-delete bar). Items go one by one; the fresh list is returned.
+  app.post<{ Params: { id: string }; Body: { itemIds?: unknown } }>("/api/playlists/:id/remove", async (req, reply) => {
+    try {
+      const s = await owned(req, reply, true); if (!s) return;
+      const ids = req.body?.itemIds;
+      if (!Array.isArray(ids) || ids.length === 0 || ids.length > 500 || !ids.every((i) => typeof i === "string" && ID.test(i))) return reply.code(400).send({ error: "Choose at least one song to remove." });
+      for (const itemId of new Set<string>(ids as string[])) await deps.bodyOrError(await deps.plex(s, `/playlists/${encodeURIComponent(req.params.id)}/items/${encodeURIComponent(itemId)}`, "DELETE"));
+      return await playlistItems(deps, s, req.params.id);
+    } catch (error) { return deps.sendPlexError(reply, error, req); }
+  });
+
   // Move one item to sit after another item; no afterItemId moves it to the start.
   app.post<{ Params: { id: string }; Body: { itemId?: unknown; afterItemId?: unknown } }>("/api/playlists/:id/move", async (req, reply) => {
     try {

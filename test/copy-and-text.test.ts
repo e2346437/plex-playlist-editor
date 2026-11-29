@@ -139,3 +139,17 @@ describe("copy a playlist", () => {
     await f.app.close();
   });
 });
+
+describe("drag to reorder (client script)", () => {
+  const page = renderMainPage({ csrf: "c", profileId: "1", playlists: [] });
+  it("stops the browser's own image drag from cancelling a card drag", () => {
+    expect(page).toContain('draggable="false"');
+    expect(page).toContain('addEventListener("dragstart"');
+    expect(page).toContain("-webkit-user-drag: none");
+  });
+  it("has a drag handle, and no reordering for smart playlists or while selecting", () => {
+    expect(page).toContain('class="grip"');
+    expect(page).toContain("function canReorder(){return !!S.current&&!S.current.smart&&!S.sel.on}");
+    expect(page).toContain("touch-action: none");
+  });
+});

@@ -216,6 +216,10 @@ body.dragging .emptybox { border-color: var(--accent); background: var(--accent-
 .profiles .lock { margin-left: auto; color: var(--muted); font-size: .86rem }
 .pinrow { display: flex; gap: 8px; padding: 4px 8px 10px 52px; flex-wrap: wrap }
 .pinrow input { width: 8em; letter-spacing: .4em; text-align: center }
+.card img { -webkit-user-drag: none; user-select: none }
+.card .grip { position: absolute; top: 14px; left: 48px; width: 32px; height: 26px; border-radius: 999px; background: rgb(0 0 0 / .55); color: #fff; display: grid; place-items: center; cursor: grab; touch-action: none }
+.card .grip svg { transform: rotate(90deg) }
+.card .grip:active { cursor: grabbing }
 .selwrap { display: flex; align-items: center }
 .selbar { position: sticky; top: 0; z-index: 5; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0 0 12px; padding: 10px 12px; background: var(--raise); border: 1px solid var(--accent); border-radius: var(--r); box-shadow: 0 8px 22px var(--shadow) }
 .selbar #selCount { flex: 1 1 140px; font-weight: 700 }
@@ -321,16 +325,16 @@ var PAL=[["#d2603f","#6b2140"],["#3d7fc6","#1b2f63"],["#8a5cc2","#2b1d4f"],["#2f
 function hash(s){var h=0;for(var i=0;i<s.length;i++)h=(h*31+s.charCodeAt(i))|0;return Math.abs(h)}
 function tileStyle(name){var p=PAL[hash(name||"?")%PAL.length];return "background:linear-gradient(150deg,"+p[0]+","+p[1]+")"}
 function initials(name){return (name||"?").split(/\s+/).filter(Boolean).map(function(w){return w[0]}).join("").slice(0,3)}
-function artHTML(art,album){return '<span class="art" style="'+tileStyle(album)+'" aria-hidden="true"><span class="ini">'+esc(initials(album))+'</span>'+(art?'<img src="'+esc(art)+'" alt="" loading="lazy" onerror="this.remove()">':"")+'</span>'}
+function artHTML(art,album){return '<span class="art" style="'+tileStyle(album)+'" aria-hidden="true"><span class="ini">'+esc(initials(album))+'</span>'+(art?'<img src="'+esc(art)+'" alt="" draggable="false" loading="lazy" onerror="this.remove()">':"")+'</span>'}
 function mosaicHTML(items){
   var seen={},arts=[];items.forEach(function(t){var k=t.albumId||t.album;if(!seen[k]&&arts.length<4){seen[k]=1;arts.push(t)}});
   if(!arts.length)return '<span class="mosaic" aria-hidden="true"></span>';
   while(arts.length<4)arts.push(arts[arts.length%Math.max(1,arts.length)]);
-  return '<span class="mosaic" aria-hidden="true">'+arts.map(function(t){return '<i style="'+tileStyle(t.album)+'">'+(t.art?'<img src="'+esc(t.art)+'" alt="" loading="lazy" onerror="this.remove()">':"")+'</i>'}).join("")+'</span>';
+  return '<span class="mosaic" aria-hidden="true">'+arts.map(function(t){return '<i style="'+tileStyle(t.album)+'">'+(t.art?'<img src="'+esc(t.art)+'" alt="" draggable="false" loading="lazy" onerror="this.remove()">':"")+'</i>'}).join("")+'</span>';
 }
 
 // Plex's own cover for a playlist, through the /art proxy; the gradient tile shows if it is missing or fails to load.
-function coverHTML(p){return '<span class="mosaic cover" style="'+tileStyle(p.title)+'" aria-hidden="true"><img src="'+esc(p.art)+'" alt="" loading="lazy" onerror="this.remove()"></span>'}
+function coverHTML(p){return '<span class="mosaic cover" style="'+tileStyle(p.title)+'" aria-hidden="true"><img src="'+esc(p.art)+'" alt="" draggable="false" loading="lazy" onerror="this.remove()"></span>'}
 var toastTimer;
 function toast(msg,undo){clearTimeout(toastTimer);
   $("#toastHost").innerHTML='<div class="toast" role="status"><span>'+esc(msg)+'</span>'+(undo?'<button id="undoBtn" type="button">Undo</button>':"")+'</div>';
@@ -394,7 +398,7 @@ function renderMain(){
   m.querySelectorAll(".more").forEach(function(b){b.onclick=function(e){e.stopPropagation();cardMenu(b)}});
 }
 function pcardHTML(t,i){var sm=S.sel.on,on=sm&&S.sel.ids[t.itemId];return '<li class="card has-more'+(on?" sel":"")+'" data-i="'+esc(t.itemId)+'" tabindex="0"'+(sm?' role="checkbox" aria-checked="'+(!!on)+'" aria-label="'+esc(t.title)+' by '+esc(t.artist)+'. Press space to select."':' aria-label="'+(i+1)+'. '+esc(t.title)+' by '+esc(t.artist)+'. Press space to pick up and move."')+'>'+
-  artHTML(t.art,t.album)+(sm?'<span class="chk" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7"/></svg></span>':'<span class="pos">'+(i+1)+'</span>')+'<span class="dur">'+mmss(t.durationMs)+'</span>'+
+  artHTML(t.art,t.album)+(!sm&&!(S.current&&S.current.smart)?'<span class="grip" aria-hidden="true" title="Drag to reorder"><svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><circle cx="9" cy="6" r="1.8"/><circle cx="15" cy="6" r="1.8"/><circle cx="9" cy="12" r="1.8"/><circle cx="15" cy="12" r="1.8"/><circle cx="9" cy="18" r="1.8"/><circle cx="15" cy="18" r="1.8"/></svg></span>':"")+(sm?'<span class="chk" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7"/></svg></span>':'<span class="pos">'+(i+1)+'</span>')+'<span class="dur">'+mmss(t.durationMs)+'</span>'+
   '<span class="t"><b>'+esc(t.title)+'</b><span>'+esc(t.artist)+'</span></span>'+
   '<button class="icon-btn more" type="button" aria-label="Options for '+esc(t.title)+'" aria-haspopup="menu" aria-expanded="false" tabindex="-1">'+DOTS+'</button></li>'}
 
@@ -524,12 +528,17 @@ function lcardHTML(t,inList){return '<li class="card" data-t="'+esc(t.trackId)+'
 
 // ---- drag and drop: mouse drags at once; a finger holds for a moment first ----
 var pend=null,drag=null;
+// The browser's own drag of an image or link would cancel our pointer drag, so refuse it on cards.
+document.addEventListener("dragstart",function(e){if(e.target&&e.target.closest&&e.target.closest(".card"))e.preventDefault()});
+function canReorder(){return !!S.current&&!S.current.smart&&!S.sel.on}
 function pdown(e){
   if(e.button>0||e.target.closest("button")||S.busy)return;
   var card=e.currentTarget;
   if(card.dataset.t&&!wide())return;
+  if(card.dataset.i&&!canReorder())return;
   if(card.dataset.i==="pending")return;
-  pend={card:card,x:e.clientX,y:e.clientY,touch:e.pointerType!=="mouse",timer:null};
+  var grip=!!e.target.closest(".grip");
+  pend={card:card,x:e.clientX,y:e.clientY,touch:e.pointerType!=="mouse"&&!grip,timer:null};
   if(pend.touch)pend.timer=setTimeout(function(){if(pend)beginDrag(pend.x,pend.y)},320);
   window.addEventListener("pointermove",pmove);window.addEventListener("pointerup",pup);window.addEventListener("pointercancel",pcancel);
 }
@@ -588,7 +597,7 @@ var grab=null;
 function cardKey(e){
   var card=e.currentTarget;if(e.target!==card)return;
   if(e.key===" "||e.key==="Enter"){e.preventDefault();
-    if(!grab){if(S.busy||card.dataset.i==="pending")return;grab={card:card,from:S.items.findIndex(function(x){return x.itemId===card.dataset.i})};card.classList.add("grabbed");say("Picked up "+S.items[grab.from].title+". Use arrow keys to move, space to drop, escape to cancel.")}
+    if(!grab){if(S.busy||card.dataset.i==="pending"||!canReorder())return;grab={card:card,from:S.items.findIndex(function(x){return x.itemId===card.dataset.i})};card.classList.add("grabbed");say("Picked up "+S.items[grab.from].title+". Use arrow keys to move, space to drop, escape to cancel.")}
     else dropKey(true);return}
   if(e.key==="ContextMenu"||(e.shiftKey&&e.key==="F10")){e.preventDefault();cardMenu(card.querySelector(".more"));return}
   if(!grab)return;

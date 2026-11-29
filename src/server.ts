@@ -8,12 +8,20 @@ import { registerLibraryRoutes } from "./library.js";
 import { renderMainPage } from "./ui/main-page.js";
 
 const COOKIE = "plex_session";
-const MAX_AGE = 7 * 24 * 60 * 60 * 1000;
+const DAY = 24 * 60 * 60 * 1000;
+const MAX_AGE = 30 * DAY;
+// Plex JWTs live 7 days; refreshing a day early leaves slack for a failed attempt.
+const REFRESH_WINDOW = DAY;
+const REFRESH_BACKOFF = 60_000;
+const STALE_MESSAGE = "Plex rejected the session. Sign in again.";
+const RATE_LIMIT_MESSAGE = "Plex is rate limiting sign-in. Wait a minute, then reload.";
 // token is only for the Plex Media Server. plexToken and accountToken are for plex.tv / clients.plex.tv:
 // plexToken is this profile's own plex.tv token, accountToken the signed-in account's (used to list and switch Home profiles).
 type Tokens = { token: string; plexToken: string; accountToken: string };
-type Session = Identity & Tokens & { id: string; profileId: string; csrf: string; expires: number };
-type UserProfile = { id: string; uuid: string; title: string; hasPin: boolean };
+// pinProtected is remembered so an unprotected profile can be re-switched without asking for a PIN; unknown counts as protected.
+type Session = Identity & Tokens & { id: string; profileId: string; csrf: string; expires: number; pinProtected: boolean };
+// `open` is true only when Plex explicitly says the profile has no PIN; anything else is treated as protected.
+type UserProfile = { id: string; uuid: string; title: string; hasPin: boolean; open: boolean };
 type PendingPin = Identity & { state: string; pinId: number; code: string; expires: number };
 
 function keyFromSecret(secret: string): Buffer {
@@ -45,13 +53,29 @@ function publicJwk(identity: Identity) {
   const kid = createHash("sha256").update(JSON.stringify({ crv: jwk.crv, kty: jwk.kty, x: jwk.x })).digest("base64url");
   return { kty: jwk.kty, crv: jwk.crv, x: jwk.x, kid, alg: "EdDSA", use: "sig" };
 }
-function makeDeviceJwt(identity: Identity): string {
+function signJwt(identity: Identity, claims: Record<string, unknown>): string {
   const header = Buffer.from(JSON.stringify({ alg: "EdDSA", typ: "JWT", kid: publicJwk(identity).kid })).toString("base64url");
   const now = Math.floor(Date.now() / 1000);
-  const payload = Buffer.from(JSON.stringify({ aud: "plex.tv", iss: identity.clientId, sub: identity.clientId, iat: now, exp: now + 60 })).toString("base64url");
+  const payload = Buffer.from(JSON.stringify({ ...claims, aud: "plex.tv", iss: identity.clientId, iat: now, exp: now + 60 })).toString("base64url");
   const input = `${header}.${payload}`;
   const key = createPrivateKey({ key: JSON.parse(identity.privateJwk) as JsonWebKey, format: "jwk" });
   return `${input}.${sign(null, Buffer.from(input), key).toString("base64url")}`;
+}
+function makeDeviceJwt(identity: Identity): string {
+  return signJwt(identity, { sub: identity.clientId });
+}
+// Step 2 of Plex's token refresh: proves possession of the registered key and binds the request to a fresh nonce.
+function makeRefreshJwt(identity: Identity, nonce: string): string {
+  return signJwt(identity, { nonce, scope: "username,email,friendly_name" });
+}
+// Seconds since the epoch from a JWT's exp claim, read without verifying anything; undefined for non-JWT tokens.
+function jwtExpiry(token: string): number | undefined {
+  const parts = token.split(".");
+  if (parts.length !== 3) return undefined;
+  try {
+    const exp = (JSON.parse(Buffer.from(parts[1]!, "base64url").toString("utf8")) as { exp?: unknown }).exp;
+    return typeof exp === "number" && Number.isFinite(exp) ? exp : undefined;
+  } catch { return undefined; }
 }
 
 const PENDING_PINS_SQL = "CREATE TABLE pending_pins(browser_id TEXT PRIMARY KEY, state TEXT NOT NULL, pin_id INTEGER NOT NULL, code TEXT NOT NULL, expires INTEGER NOT NULL, client_id TEXT NOT NULL, private_jwk TEXT NOT NULL)";
@@ -68,7 +92,7 @@ class Store {
   private migrate(): void {
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      this.db.exec("CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY, profile TEXT NOT NULL, token TEXT NOT NULL, csrf TEXT NOT NULL, expires INTEGER NOT NULL, client_id TEXT, private_jwk TEXT, plex_token TEXT, account_token TEXT)");
+      this.db.exec("CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY, profile TEXT NOT NULL, token TEXT NOT NULL, csrf TEXT NOT NULL, expires INTEGER NOT NULL, client_id TEXT, private_jwk TEXT, plex_token TEXT, account_token TEXT, protected INTEGER)");
       this.db.exec(PENDING_PINS_SQL.replace("CREATE TABLE", "CREATE TABLE IF NOT EXISTS"));
       // Pending PINs are short-lived, so an old-schema table is dropped rather than converted.
       const pins = this.columns("pending_pins");
@@ -79,6 +103,7 @@ class Store {
       // Rows from before these columns existed keep NULL and fall back to `token` when read.
       if (!sessions.has("plex_token")) this.db.exec("ALTER TABLE sessions ADD COLUMN plex_token TEXT");
       if (!sessions.has("account_token")) this.db.exec("ALTER TABLE sessions ADD COLUMN account_token TEXT");
+      if (!sessions.has("protected")) this.db.exec("ALTER TABLE sessions ADD COLUMN protected INTEGER");
       // Sessions from before per-sign-in identities hold legacy tokens that Plex rejects.
       this.db.exec("DELETE FROM sessions WHERE client_id IS NULL OR private_jwk IS NULL");
       this.db.exec("COMMIT");
@@ -87,20 +112,37 @@ class Store {
       throw error;
     }
   }
-  save(id: string, profile: string, tokens: Tokens, csrf: string, expires: number, identity: Identity): void {
+  save(id: string, profile: string, tokens: Tokens, csrf: string, expires: number, identity: Identity, pinProtected: boolean): void {
     const enc = (value: string): string => encryptToken(value, this.secret);
-    this.db.prepare("INSERT OR REPLACE INTO sessions(id, profile, token, csrf, expires, client_id, private_jwk, plex_token, account_token) VALUES(?,?,?,?,?,?,?,?,?)")
-      .run(id, profile, enc(tokens.token), csrf, expires, identity.clientId, enc(identity.privateJwk), enc(tokens.plexToken), enc(tokens.accountToken));
+    this.db.prepare("INSERT OR REPLACE INTO sessions(id, profile, token, csrf, expires, client_id, private_jwk, plex_token, account_token, protected) VALUES(?,?,?,?,?,?,?,?,?,?)")
+      .run(id, profile, enc(tokens.token), csrf, expires, identity.clientId, enc(identity.privateJwk), enc(tokens.plexToken), enc(tokens.accountToken), pinProtected ? 1 : 0);
   }
   get(id: string): Session | undefined {
-    const row = this.db.prepare("SELECT * FROM sessions WHERE id=? AND expires>? AND client_id IS NOT NULL AND private_jwk IS NOT NULL").get(id, Date.now()) as { id: string; profile: string; token: string; csrf: string; expires: number; client_id: string; private_jwk: string; plex_token: string | null; account_token: string | null } | undefined;
+    const row = this.db.prepare("SELECT * FROM sessions WHERE id=? AND expires>? AND client_id IS NOT NULL AND private_jwk IS NOT NULL").get(id, Date.now()) as { id: string; profile: string; token: string; csrf: string; expires: number; client_id: string; private_jwk: string; plex_token: string | null; account_token: string | null; protected: number | null } | undefined;
     if (!row) return undefined;
     const token = decryptToken(row.token, this.secret);
     return {
       id: row.id, profileId: row.profile, token, csrf: row.csrf, expires: row.expires, clientId: row.client_id, privateJwk: decryptToken(row.private_jwk, this.secret),
       plexToken: row.plex_token ? decryptToken(row.plex_token, this.secret) : token,
       accountToken: row.account_token ? decryptToken(row.account_token, this.secret) : token,
+      pinProtected: row.protected !== 0,
     };
+  }
+  // A refreshed account token replaces the old one on every session of this sign-in; account sessions use it for the server too.
+  updateAccountToken(clientId: string, accountToken: string): void {
+    const enc = (): string => encryptToken(accountToken, this.secret);
+    this.db.prepare("UPDATE sessions SET account_token=?, token=CASE WHEN profile='' THEN ? ELSE token END, plex_token=CASE WHEN profile='' THEN ? ELSE plex_token END WHERE client_id=?")
+      .run(enc(), enc(), enc(), clientId);
+  }
+  updateProfileTokens(id: string, token: string, plexToken: string): void {
+    this.db.prepare("UPDATE sessions SET token=?, plex_token=? WHERE id=?").run(encryptToken(token, this.secret), encryptToken(plexToken, this.secret), id);
+  }
+  // Sliding expiry: the last extension is expires - ttl, so no extra column is needed. Returns the new expiry when it moved.
+  extend(id: string, now: number, ttl: number): number | undefined {
+    const row = this.db.prepare("SELECT expires FROM sessions WHERE id=? AND expires>?").get(id, now) as { expires: number } | undefined;
+    if (!row || now - (row.expires - ttl) <= DAY) return undefined;
+    this.db.prepare("UPDATE sessions SET expires=? WHERE id=?").run(now + ttl, id);
+    return now + ttl;
   }
   delete(id: string): void {
     this.db.prepare("DELETE FROM sessions WHERE id=?").run(id);
@@ -143,7 +185,7 @@ function attribute(xml: string, name: string): string | undefined {
 export function plexErrorMessage(status: number, body = ""): string {
   const supplied = attribute(body, "message") ?? attribute(body, "error");
   if (supplied) return supplied.slice(0, 240);
-  if (status === 401) return "Plex rejected the session. Sign in again.";
+  if (status === 401 || status === 498) return STALE_MESSAGE;
   if (status === 404) return "That Plex item was not found.";
   if (status >= 500) return "Plex is temporarily unavailable. Try again shortly.";
   return `Plex request failed (${status}).`;
@@ -161,7 +203,7 @@ function profileList(body: string): UserProfile[] {
     const id = typeof user.id === "number" || typeof user.id === "string" ? String(user.id) : "";
     const title = [user.title, user.username].find((v): v is string => typeof v === "string" && v !== "");
     if (!id || typeof user.uuid !== "string" || !user.uuid || !title) return [];
-    return [{ id, uuid: user.uuid, title, hasPin: user.protected === true }];
+    return [{ id, uuid: user.uuid, title, hasPin: user.protected === true, open: user.protected === false }];
   });
 }
 function playlistList(xml: string): PlaylistRecord[] {
@@ -211,16 +253,25 @@ export function buildApp(options: AppOptions = {}): FastifyInstance {
   const dbPath = join(options.dataDir ?? process.env.DATA_DIR ?? ".", "sessions.sqlite");
   mkdirSync(options.dataDir ?? process.env.DATA_DIR ?? ".", { recursive: true });
   const store = new Store(dbPath, secret);
+  const ttl = options.sessionTtlMs ?? MAX_AGE;
+  // Sliding expiry: a session in use is extended, at most once a day, and the browser is given the new lifetime.
+  app.addHook("onRequest", async (req, reply) => {
+    const id = cookieValue(req);
+    if (id && store.extend(id, Date.now(), ttl) !== undefined) {
+      reply.header("set-cookie", `${COOKIE}=${id}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=${Math.floor(ttl / 1000)}`);
+    }
+  });
   const pms = (options.plexBaseUrl ?? process.env.PLEX_SERVER_URL ?? "http://127.0.0.1:32400").replace(/\/$/, "");
   const plexTv = (options.plexTvBaseUrl ?? "https://plex.tv").replace(/\/$/, "");
   const clients = (options.clientsBaseUrl ?? "https://clients.plex.tv").replace(/\/$/, "");
   const fetcher = options.fetcher ?? fetch;
-  const ttl = options.sessionTtlMs ?? MAX_AGE;
 
   // `as` is set for calls made on behalf of a signed-in session so a 401 can be diagnosed without logging the token.
   async function plexCall(url: string, init?: RequestInit, as?: { kind: "profile" | "account"; token: string }): Promise<Response> {
+    // Requests to plex.tv carry tokens, JWTs or PINs that must never be replayed to wherever a redirect points.
+    const credentialed = url.startsWith(`${clients}/`) || url.startsWith(`${plexTv}/`);
     let response: Response;
-    try { response = await fetcher(url, init); }
+    try { response = await fetcher(url, credentialed ? { ...init, redirect: "error" } : init); }
     catch { throw new PlexNetworkError(); }
     if (as && response.status === 401) {
       const target = new URL(url);
@@ -236,9 +287,10 @@ export function buildApp(options: AppOptions = {}): FastifyInstance {
     if (!response.ok) throw new PlexHttpError(response.status, body);
     return body;
   }
-  async function establish(reply: FastifyReply, profileId: string, tokens: Tokens, identity: Identity): Promise<void> {
+  async function establish(reply: FastifyReply, profileId: string, tokens: Tokens, identity: Identity, pinProtected = false): Promise<void> {
     const id = randomUUID(), csrf = randomBytes(32).toString("base64url"), expires = Date.now() + ttl;
-    store.save(id, profileId, tokens, csrf, expires, identity);
+    store.save(id, profileId, tokens, csrf, expires, identity, pinProtected);
+    reply.removeHeader("set-cookie");
     reply.header("set-cookie", `${COOKIE}=${id}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=${Math.floor(ttl / 1000)}`);
   }
   function getSession(req: FastifyRequest): Session | undefined {
@@ -250,15 +302,137 @@ export function buildApp(options: AppOptions = {}): FastifyInstance {
     if (!session) { await reply.code(401).send({ error: "Sign in required" }); return; }
     return session;
   }
+  // Token refresh (Plex JWT flow): nonce, then a JWT signed with this sign-in's own key, exchanged for a new account token.
+  const refreshing = new Map<string, Promise<string>>();
+  const refreshBackoff = new Map<string, number>();
+  async function doRefresh(session: Session): Promise<string> {
+    const base = { "X-Plex-Client-Identifier": session.clientId, "X-Plex-Product": "Plex Playlist Editor", Accept: "application/json" };
+    try {
+      const nonce = responseJson<{ nonce?: unknown }>(await bodyOrError(await plexCall(`${clients}/api/v2/auth/nonce`, { headers: base }))).nonce;
+      if (typeof nonce !== "string" || !nonce) throw new Error("Plex returned an invalid response");
+      const response = await plexCall(`${clients}/api/v2/auth/token`, {
+        method: "POST", headers: { ...base, "Content-Type": "application/json" }, body: JSON.stringify({ jwt: makeRefreshJwt(session, nonce) }),
+      });
+      const token = responseJson<{ auth_token?: unknown }>(await bodyOrError(response)).auth_token;
+      if (typeof token !== "string" || !token) throw new Error("Plex returned an invalid response");
+      store.updateAccountToken(session.clientId, token);
+      refreshBackoff.delete(session.clientId);
+      app.log.info({ event: "token_refresh", result: "ok" }, "Refreshed the Plex account token");
+      return token;
+    } catch (error) {
+      const status = error instanceof PlexHttpError ? error.status : undefined;
+      app.log.info({ event: "token_refresh", result: "failed", ...(status === undefined ? {} : { status }) }, "Could not refresh the Plex account token");
+      if (status === 429) refreshBackoff.set(session.clientId, Date.now() + REFRESH_BACKOFF);
+      // Plex refused the refresh itself (bad key, token too old, ...): the session cannot be recovered.
+      if (status !== undefined && status >= 400 && status < 500 && status !== 429) throw new SessionExpiredError();
+      throw error;
+    }
+  }
+  // One refresh per sign-in at a time; concurrent requests share it and each updates its own in-memory copy.
+  async function refreshAccountToken(session: Session): Promise<void> {
+    let pending = refreshing.get(session.clientId);
+    if (!pending) {
+      const until = refreshBackoff.get(session.clientId);
+      if (until !== undefined) {
+        if (until > Date.now()) throw new PlexHttpError(429, "");
+        refreshBackoff.delete(session.clientId);
+      }
+      pending = doRefresh(session).finally(() => refreshing.delete(session.clientId));
+      refreshing.set(session.clientId, pending);
+    }
+    reloadTokens(session, await pending);
+  }
+  // Another request may already have refreshed or re-switched this session; the database is the source of truth.
+  function reloadTokens(session: Session, accountToken?: string): void {
+    const latest = store.get(session.id);
+    if (latest) { session.token = latest.token; session.plexToken = latest.plexToken; session.accountToken = latest.accountToken; }
+    else if (accountToken) { session.accountToken = accountToken; if (!session.profileId) { session.token = accountToken; session.plexToken = accountToken; } }
+  }
+  // Refresh ahead of expiry. A token that is merely close to expiring survives a failed attempt; an expired one does not.
+  async function ensureFresh(session: Session): Promise<void> {
+    reloadTokens(session);
+    const exp = jwtExpiry(session.accountToken);
+    if (exp === undefined) return;
+    const msLeft = exp * 1000 - Date.now();
+    if (msLeft > REFRESH_WINDOW) return;
+    try { await refreshAccountToken(session); }
+    catch (error) {
+      if (msLeft > 0 && !(error instanceof SessionExpiredError)) return;
+      throw error;
+    }
+  }
+  // Calls to plex.tv / clients.plex.tv made with the account token. `build` runs again after a refresh so it picks up the new token.
+  // retry is off for PIN-bearing requests: replaying a PIN would count as a second attempt, so they are never resent.
+  async function accountCall(session: Session, url: string, build: () => RequestInit, retry = true): Promise<Response> {
+    await ensureFresh(session);
+    const used = session.accountToken;
+    const response = await plexCall(url, build(), asPlexTv(session));
+    if (retry && (response.status === 498 || response.status === 401) && jwtExpiry(used) !== undefined) {
+      // A concurrent request may already have refreshed this sign-in's token; only refresh again if it has not.
+      reloadTokens(session);
+      if (session.accountToken === used) await refreshAccountToken(session);
+      return plexCall(url, build(), asPlexTv(session));
+    }
+    return response;
+  }
+  // Server calls. Account sessions use the account JWT for the server too; profile sessions use a server token that Plex can
+  // retire, so an unprotected profile gets one silent re-switch when the server rejects it.
+  const recovering = new Map<string, Promise<boolean>>();
   async function authedPlex(session: Session, path: string, method = "GET", extraHeaders: Record<string, string> = {}): Promise<Response> {
-    return plexCall(`${pms}${path}`, { method, headers: { "X-Plex-Client-Identifier": session.clientId, "X-Plex-Product": "Plex Playlist Editor", "X-Plex-Token": session.token, Accept: "application/xml", ...extraHeaders } }, asPms(session));
+    if (!session.profileId) await ensureFresh(session);
+    const send = (): Promise<Response> => plexCall(`${pms}${path}`, { method, headers: { "X-Plex-Client-Identifier": session.clientId, "X-Plex-Product": "Plex Playlist Editor", "X-Plex-Token": session.token, Accept: "application/xml", ...extraHeaders } }, asPms(session));
+    const used = session.token;
+    const response = await send();
+    if (response.status === 401 && session.profileId) {
+      reloadTokens(session);
+      if (session.token !== used) return send(); // another request already repaired this session
+      if (!session.pinProtected && await recoverProfileSession(session)) return send();
+    }
+    return response;
+  }
+  async function recoverProfileSession(session: Session): Promise<boolean> {
+    let pending = recovering.get(session.id);
+    if (!pending) {
+      pending = reswitchProfile(session).finally(() => recovering.delete(session.id));
+      recovering.set(session.id, pending);
+    }
+    const ok = await pending;
+    if (ok) reloadTokens(session);
+    return ok;
+  }
+  async function reswitchProfile(session: Session): Promise<boolean> {
+    try {
+      const profile = (await homeProfiles(session)).find((user) => user.id === session.profileId);
+      if (!profile?.open) return false;
+      const switched = await switchProfile(session, profile);
+      if (!switched) return false;
+      store.updateProfileTokens(session.id, await serverAccessToken(session, switched), switched);
+      app.log.info({ event: "profile_recovery", result: "ok" }, "Re-switched the profile after the server rejected its token");
+      return true;
+    } catch (error) {
+      const status = error instanceof PlexHttpError ? error.status : undefined;
+      app.log.info({ event: "profile_recovery", result: "failed", ...(status === undefined ? {} : { status }) }, "Could not recover the profile session");
+      // Plex refusing the re-switch means the session is gone; rate limits, outages and network errors say nothing about it, so keep it.
+      if (error instanceof SessionExpiredError || (status !== undefined && status >= 400 && status < 500 && status !== 429)) return false;
+      throw error;
+    }
   }
   function homeHeaders(session: Session): Record<string, string> {
     return { "X-Plex-Token": session.accountToken, "X-Plex-Client-Identifier": session.clientId, "X-Plex-Product": "Plex Playlist Editor", Accept: "application/json" };
   }
   async function homeProfiles(session: Session): Promise<UserProfile[]> {
-    const response = await plexCall(`${clients}/api/v2/home/users`, { headers: homeHeaders(session) }, asPlexTv(session));
+    const response = await accountCall(session, `${clients}/api/v2/home/users`, () => ({ headers: homeHeaders(session) }));
     return profileList(await bodyOrError(response));
+  }
+  // The PIN goes in the form body, not the URL, so it never reaches access logs. Returns the switched profile's plex.tv token.
+  async function switchProfile(session: Session, profile: UserProfile, pin?: string): Promise<string | undefined> {
+    const response = await accountCall(session, `${clients}/api/v2/home/users/${encodeURIComponent(profile.uuid)}/switch`, () => ({
+      method: "POST",
+      headers: { ...homeHeaders(session), ...(pin ? { "Content-Type": "application/x-www-form-urlencoded" } : {}) },
+      ...(pin ? { body: new URLSearchParams({ pin }).toString() } : {}),
+    }), !pin);
+    const data = responseJson<{ authToken?: unknown; authenticationToken?: unknown }>(await bodyOrError(response));
+    return [data.authToken, data.authenticationToken].find((v): v is string => typeof v === "string" && v !== "");
   }
   // A switched profile token is not necessarily accepted by this Plex Media Server; the per-server access token from
   // the resources list is. The account's own token is used as-is, so this only runs for profile sessions.
@@ -326,14 +500,19 @@ export function buildApp(options: AppOptions = {}): FastifyInstance {
   // A 401 for a signed-in session means Plex no longer accepts its token: drop it so the user can sign in again.
   // The cookie holds the session id or, before sign-in completes, the pending-PIN browser id, so both rows are cleared.
   async function sendPlexError(reply: FastifyReply, error: unknown, session?: Session, redirectTo?: string): Promise<unknown> {
-    if (session && error instanceof PlexHttpError && error.status === 401) {
+    const stale = error instanceof SessionExpiredError || (error instanceof PlexHttpError && (error.status === 401 || error.status === 498));
+    if (session && stale) {
       store.delete(session.id);
       store.clearPendingPin(session.id);
+      // Replaces any lifetime-extension cookie set earlier in this request.
+      reply.removeHeader("set-cookie");
       reply.header("set-cookie", `${COOKIE}=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0`);
       if (redirectTo) return reply.code(302).redirect(redirectTo);
     }
+    if (error instanceof SessionExpiredError) return reply.code(401).send({ error: STALE_MESSAGE });
     if (error instanceof PlexNetworkError) return reply.code(502).send({ error: "Could not reach Plex. Check the server and try again." });
-    if (error instanceof PlexHttpError) return reply.code(error.status === 401 ? 401 : error.status === 404 ? 404 : error.status >= 500 ? 503 : 502).send({ error: plexErrorMessage(error.status, error.body) });
+    if (error instanceof PlexHttpError && error.status === 429) return reply.code(429).send({ error: RATE_LIMIT_MESSAGE });
+    if (error instanceof PlexHttpError) return reply.code(stale ? 401 : error.status === 404 ? 404 : error.status >= 500 ? 503 : 502).send({ error: plexErrorMessage(error.status, error.body) });
     if (error instanceof Error) return reply.code(502).send({ error: error.message });
     throw error;
   }
@@ -360,10 +539,11 @@ export function buildApp(options: AppOptions = {}): FastifyInstance {
       const expires = pinExpiry(data, Date.now());
       const state = randomBytes(24).toString("base64url");
       store.savePendingPin(browserId, state, data.id, data.code, expires, identity);
+      reply.removeHeader("set-cookie"); // replaces any lifetime-extension cookie set for the same name
       reply.header("set-cookie", `${COOKIE}=${browserId}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=${Math.max(0, Math.floor((expires - Date.now()) / 1000))}`);
       return reply.type("text/html").send(signInPage(identity.clientId, state, data.code));
     } catch (error) {
-      if (error instanceof PlexHttpError && error.status === 429) return reply.code(429).send({ error: "Plex is rate limiting sign-in. Wait a minute, then reload." });
+      if (error instanceof PlexHttpError && error.status === 429) return reply.code(429).send({ error: RATE_LIMIT_MESSAGE });
       return sendPlexError(reply, error);
     }
   });
@@ -389,7 +569,7 @@ export function buildApp(options: AppOptions = {}): FastifyInstance {
       await establish(reply, "", { token: data.authToken, plexToken: data.authToken, accountToken: data.authToken }, auth);
       return reply.send({ status: "signed-in" });
     } catch (error) {
-      if (error instanceof PlexHttpError && error.status === 429) return reply.code(429).send({ error: "Plex is rate limiting sign-in. Wait a minute, then reload." });
+      if (error instanceof PlexHttpError && error.status === 429) return reply.code(429).send({ error: RATE_LIMIT_MESSAGE });
       return sendPlexError(reply, error);
     }
   });
@@ -412,17 +592,12 @@ export function buildApp(options: AppOptions = {}): FastifyInstance {
       const profile = (await homeProfiles(session)).find((user) => user.id === userId);
       if (!profile) return reply.code(404).send({ error: "Plex profile not found" });
       if (profile.hasPin && !req.body.pin) return reply.code(400).send({ error: "This profile requires a PIN." });
-      // The PIN goes in the form body, not the URL, so it never reaches access logs.
       pinSent = profile.hasPin;
-      const response = await plexCall(`${clients}/api/v2/home/users/${encodeURIComponent(profile.uuid)}/switch`, {
-        method: "POST",
-        headers: { ...homeHeaders(session), ...(pinSent ? { "Content-Type": "application/x-www-form-urlencoded" } : {}) },
-        ...(pinSent ? { body: new URLSearchParams({ pin: req.body.pin! }).toString() } : {}),
-      }, asPlexTv(session));
-      const data = responseJson<{ authToken?: unknown; authenticationToken?: unknown }>(await bodyOrError(response));
-      const token = [data.authToken, data.authenticationToken].find((v): v is string => typeof v === "string" && v !== "");
+      const token = await switchProfile(session, profile, pinSent ? req.body.pin : undefined);
       if (!token) return reply.code(502).send({ error: "Plex did not return a profile token" });
-      await establish(reply, profile.id, { token: await serverAccessToken(session, token), plexToken: token, accountToken: session.accountToken }, session);
+      const serverToken = await serverAccessToken(session, token);
+      reloadTokens(session); // the account token may have been refreshed meanwhile
+      await establish(reply, profile.id, { token: serverToken, plexToken: token, accountToken: session.accountToken }, session, !profile.open);
       return reply.redirect("/");
     } catch (error) {
       if (pinSent && error instanceof PlexHttpError && (error.status === 401 || error.status === 403)) return reply.code(403).send({ error: "That profile PIN was not accepted." });
@@ -512,3 +687,5 @@ class PlexHttpError extends Error {
   constructor(readonly status: number, readonly body: string) { super(plexErrorMessage(status, body)); }
 }
 class PlexNetworkError extends Error {}
+// The account token could not be refreshed and Plex will not accept the session any more.
+class SessionExpiredError extends Error {}

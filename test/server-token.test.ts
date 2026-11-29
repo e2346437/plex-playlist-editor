@@ -144,8 +144,9 @@ describe("plex_401 diagnostics", () => {
     const res = await app.inject({ method: "GET", url: "/playlists", headers: { cookie } });
     expect(res.statusCode).toBe(401);
     const lines = events("plex_401");
-    expect(lines).toHaveLength(1);
-    expect(lines[0]).toMatchObject({ level: 40, event: "plex_401", host, path: "/playlists", session: "profile", tokenShape: `legacy:${SERVER_TOKEN.length}` });
+    // An unprotected profile is silently re-switched once, so the rejected request is made (and logged) twice.
+    expect(lines).toHaveLength(2);
+    for (const line of lines) expect(line).toMatchObject({ level: 40, event: "plex_401", host, path: "/playlists", session: "profile", tokenShape: `legacy:${SERVER_TOKEN.length}` });
     expect(Object.keys(lines[0]!).sort()).toEqual(["event", "host", "level", "msg", "path", "pid", "hostname", "session", "time", "tokenShape"].sort());
     const output = logs.join("");
     expect(output).not.toContain(SERVER_TOKEN);

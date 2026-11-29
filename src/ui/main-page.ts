@@ -10,7 +10,7 @@ function scriptJson(value: unknown): string {
   return JSON.stringify(value).replace(/</g, "\\u003c").replace(/\u2028/g, "\\u2028").replace(/\u2029/g, "\\u2029");
 }
 
-export type MainPagePlaylist = { id: string; title: string };
+export type MainPagePlaylist = { id: string; title: string; smart?: boolean; art?: string };
 export function renderMainPage(options: { csrf: string; profileId: string; playlists: MainPagePlaylist[] }): string {
   return `<!doctype html><html lang="en" data-mode="dark"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
@@ -216,6 +216,10 @@ body.dragging .emptybox { border-color: var(--accent); background: var(--accent-
 .profiles .lock { margin-left: auto; color: var(--muted); font-size: .86rem }
 .pinrow { display: flex; gap: 8px; padding: 4px 8px 10px 52px; flex-wrap: wrap }
 .pinrow input { width: 8em; letter-spacing: .4em; text-align: center }
+.modes { display: flex; gap: 6px; margin: 10px 0 14px }
+.modes button { flex: 1; min-height: 40px; border: 1px solid var(--line); background: var(--surface); color: var(--muted); border-radius: 999px; font-weight: 700 }
+.modes button[aria-pressed=true] { background: var(--accent-soft); color: var(--accent); border-color: var(--accent) }
+.sheet .err { color: var(--danger); font-size: .9rem; margin: 8px 0 }
 .pinrow .err { width: 100%; color: var(--danger); font-size: .9rem; margin: 0 }
 .sheet .foot { display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; border-top: 1px solid var(--line); padding-top: 12px }
 
@@ -231,6 +235,7 @@ a.who { text-decoration: none; color: var(--fg) }
 .who .avatar { background: var(--accent-soft); color: var(--accent) }
 .art img, .mosaic img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; display: block }
 .mosaic i { position: relative; overflow: hidden }
+.mosaic.cover { position: relative; display: block }
 .card[data-i="pending"] { opacity: .6 }
 body.saving .card { cursor: progress }
 `;
@@ -299,7 +304,7 @@ function api(method,url,body){
 
 // ---- state ----
 var S={playlists:initialPlaylists.slice(),current:null,items:[],loading:false,busy:false,
-  albums:[],albumsTotal:0,albumsLoaded:false,album:null,albumTracks:[],query:"",results:[],searching:false,tab:"playlist"};
+  albums:[],albumsTotal:0,albumsLoaded:false,album:null,albumTracks:[],query:"",results:[],albumResults:[],mode:"tracks",searching:false,tab:"playlist"};
 
 // ---- artwork: Plex cover when there is one, otherwise a tile made from the album name ----
 var PAL=[["#d2603f","#6b2140"],["#3d7fc6","#1b2f63"],["#8a5cc2","#2b1d4f"],["#2f9a74","#0f3b3a"],["#d39a35","#6a3014"],["#c4508b","#401a3d"],["#5b7fc4","#26365e"],["#6e9a35","#1f3b1c"]];
@@ -314,6 +319,8 @@ function mosaicHTML(items){
   return '<span class="mosaic" aria-hidden="true">'+arts.map(function(t){return '<i style="'+tileStyle(t.album)+'">'+(t.art?'<img src="'+esc(t.art)+'" alt="" loading="lazy" onerror="this.remove()">':"")+'</i>'}).join("")+'</span>';
 }
 
+// Plex's own cover for a playlist, through the /art proxy; the gradient tile shows if it is missing or fails to load.
+function coverHTML(p){return '<span class="mosaic cover" style="'+tileStyle(p.title)+'" aria-hidden="true"><img src="'+esc(p.art)+'" alt="" loading="lazy" onerror="this.remove()"></span>'}
 var toastTimer;
 function toast(msg,undo){clearTimeout(toastTimer);
   $("#toastHost").innerHTML='<div class="toast" role="status"><span>'+esc(msg)+'</span>'+(undo?'<button id="undoBtn" type="button">Undo</button>':"")+'</div>';
@@ -325,7 +332,7 @@ function guard(){if(S.busy){toast("One moment, still saving the last change.");r
 
 // ---- rail ----
 function renderRail(){
-  $("#plist").innerHTML=S.playlists.map(function(p){var cur=S.current&&S.current.id===p.id;return '<li><button type="button" data-l="'+esc(p.id)+'" aria-current="'+(cur?"true":"false")+'">'+(cur?mosaicHTML(S.items):'<span class="mosaic" style="'+tileStyle(p.title)+'" aria-hidden="true"></span>')+'<span style="min-width:0"><span class="name">'+esc(p.title)+'</span>'+(cur?'<span class="meta">'+count(S.items.length)+' · '+totalText(S.items)+'</span>':"")+'</span></button></li>'}).join("");
+  $("#plist").innerHTML=S.playlists.map(function(p){var cur=S.current&&S.current.id===p.id;return '<li><button type="button" data-l="'+esc(p.id)+'" aria-current="'+(cur?"true":"false")+'">'+(p.art?coverHTML(p):cur?mosaicHTML(S.items):'<span class="mosaic" style="'+tileStyle(p.title)+'" aria-hidden="true"></span>')+'<span style="min-width:0"><span class="name">'+esc(p.title)+'</span>'+(cur?'<span class="meta">'+count(S.items.length)+' · '+totalText(S.items)+'</span>':"")+'</span></button></li>'}).join("");
   $("#listHint").textContent=S.playlists.length?"":"No playlists yet. Make one with New playlist.";
   document.querySelectorAll("[data-l]").forEach(function(b){b.onclick=function(){openPlaylist(S.playlists.find(function(p){return p.id===b.dataset.l}))}});
 }
@@ -336,7 +343,7 @@ function openPlaylist(p,tab){
     function(e){if(S.current!==p)return;S.loading=false;renderAll();showError(e.message)});
   if(!S.albumsLoaded)loadAlbums(0);
 }
-function reloadPlaylists(){return api("GET","/playlists").then(function(list){S.playlists=list.map(function(p){return {id:p.id,title:p.title}});renderRail()})}
+function reloadPlaylists(){return api("GET","/playlists").then(function(list){S.playlists=list.map(function(p){return {id:p.id,title:p.title,smart:p.smart,art:p.art}});renderRail()})}
 $("#newBtn").onclick=function(){$("#newForm").hidden=false;$("#newBtn").hidden=true;$("#newTitle").focus()};
 $("#newTitle").onkeydown=function(e){if(e.key==="Escape"){$("#newForm").hidden=true;$("#newBtn").hidden=false}};
 $("#newForm").onsubmit=function(e){e.preventDefault();var t=$("#newTitle").value.trim();if(!t){$("#newTitle").focus();return}
@@ -381,8 +388,23 @@ function pcardHTML(t,i){return '<li class="card has-more" data-i="'+esc(t.itemId
 function togglePlMenu(){var host=$("#plMenu"),btn=$("#plMenuBtn");
   if(host.innerHTML){host.innerHTML="";btn.setAttribute("aria-expanded","false");return}
   btn.setAttribute("aria-expanded","true");
-  host.innerHTML='<div class="menu" role="menu" style="top:100%;bottom:auto"><button type="button" role="menuitem" class="rm" id="mDelete">Delete playlist…</button></div>';
-  $("#mDelete").onclick=function(){host.innerHTML="";deleteUI()};$("#mDelete").focus()}
+  host.innerHTML='<div class="menu" role="menu" style="top:100%;bottom:auto"><button type="button" role="menuitem" id="mCopy">Copy songs to…</button><hr><button type="button" role="menuitem" class="rm" id="mDelete">Delete playlist…</button></div>';
+  $("#mDelete").onclick=function(){host.innerHTML="";deleteUI()};$("#mCopy").onclick=function(){host.innerHTML="";copyUI()};$("#mCopy").focus()}
+function copyUI(){var p=S.current,others=S.playlists.filter(function(x){return x.id!==p.id&&!x.smart});
+  $("#sheetHost").innerHTML='<div class="sheet-back" id="sb"><div class="sheet" role="dialog" aria-modal="true" aria-labelledby="ch"><h2 id="ch">Copy songs from “'+esc(p.title)+'”</h2><p>Songs are added to the end of the playlist you pick. “'+esc(p.title)+'” is not changed.</p>'+
+    '<p class="err" id="cErr" role="alert"></p><label class="sr" for="cSel">Copy into</label><select class="field" id="cSel"><option value="">Choose a playlist…</option>'+others.map(function(x){return '<option value="'+esc(x.id)+'">'+esc(x.title)+'</option>'}).join("")+'<option value="__new">New playlist…</option></select>'+
+    '<input class="field" id="cName" placeholder="New playlist name" maxlength="80" autocomplete="off" hidden style="margin-top:10px">'+
+    '<div class="foot" style="border:0;padding:0;justify-content:flex-end;margin-top:14px"><button class="btn" type="button" id="cNo">Cancel</button><button class="btn primary" type="button" id="cGo">Copy songs</button></div></div></div>';
+  var close=function(){$("#sheetHost").innerHTML="";var b=$("#plMenuBtn");b&&b.focus()};
+  $("#cNo").onclick=close;$("#cSel").focus();$("#sb").onkeydown=function(e){if(e.key==="Escape")close()};
+  $("#cSel").onchange=function(){var n=$("#cSel").value==="__new";$("#cName").hidden=!n;if(n)$("#cName").focus()};
+  $("#cGo").onclick=function(){var v=$("#cSel").value,name=$("#cName").value.trim(),err=$("#cErr");
+    if(!v){err.textContent="Choose a playlist to copy into.";return}
+    if(v==="__new"&&!name){err.textContent="Name the new playlist.";$("#cName").focus();return}
+    var b=$("#cGo");b.disabled=true;err.textContent="";
+    api("POST","/api/playlists/"+encodeURIComponent(p.id)+"/copy",v==="__new"?{title:name}:{targetId:v}).then(function(r){close();
+      return reloadPlaylists().then(function(){toast("Copied "+count(r.copied)+" to "+r.playlist.title);if(S.current&&S.current.id===r.playlist.id)openPlaylist(S.playlists.find(function(x){return x.id===r.playlist.id}))})},
+      function(e){b.disabled=false;err.textContent=e.message})}}
 function deleteUI(){var p=S.current;
   $("#sheetHost").innerHTML='<div class="sheet-back" id="sb"><div class="sheet" role="alertdialog" aria-modal="true" aria-labelledby="dh" aria-describedby="dd"><h2 id="dh">Delete “'+esc(p.title)+'”?</h2><p id="dd">This removes the playlist from Plex. The songs stay in your library. This can\'t be undone.</p><div class="foot" style="border:0;padding:0;justify-content:flex-end"><button class="btn" type="button" id="dNo">Keep it</button><button class="btn danger" type="button" id="dYes">Delete playlist</button></div></div></div>';
   var close=function(){$("#sheetHost").innerHTML=""};
@@ -425,33 +447,37 @@ function removeAt(idx,quiet){if(!guard())return;var before=S.items.slice(),items
 // ---- library: albums, an album's songs, or search ----
 function loadAlbums(start){api("GET","/api/library/albums?start="+start).then(function(r){S.albums=start?S.albums.concat(r.albums):r.albums;S.albumsTotal=r.total;S.albumsLoaded=true;renderLib()},function(e){S.albumsLoaded=true;S.libError=e.message;renderLib()})}
 var searchTimer,searchSeq=0;
-function runSearch(){var q=S.query.trim(),seq=++searchSeq;if(q.length<2){S.results=[];S.searching=false;renderLib();return}
-  S.searching=true;api("GET","/api/library/search?q="+encodeURIComponent(q)).then(function(r){if(seq!==searchSeq)return;S.results=r;S.searching=false;renderLib()},function(e){if(seq!==searchSeq)return;S.searching=false;S.results=[];S.libError=e.message;renderLib()})}
+function runSearch(){var q=S.query.trim(),seq=++searchSeq,mode=S.mode;if(q.length<2){S.results=[];S.albumResults=[];S.searching=false;renderLib();return}
+  S.searching=true;api("GET","/api/library/search?q="+encodeURIComponent(q)+(mode==="albums"?"&kind=albums":"")).then(function(r){if(seq!==searchSeq)return;if(mode==="albums")S.albumResults=r;else S.results=r;S.searching=false;renderLib()},function(e){if(seq!==searchSeq)return;S.searching=false;S.results=[];S.albumResults=[];S.libError=e.message;renderLib()})}
 function renderLib(){
   var L=$("#lib");if(!S.current){L.innerHTML="";return}
   var inList={};S.items.forEach(function(t){inList[t.trackId]=1});
   var q=S.query.trim(),body;
-  if(q.length>=2){
-    body=S.searching&&!S.results.length?'<p class="hint">Searching…</p>':S.results.length?'<p class="hint" style="margin-bottom:10px">'+count(S.results.length)+' found</p><ul class="cards">'+S.results.map(function(t){return lcardHTML(t,inList)}).join("")+'</ul>':'<p class="hint">No songs match “'+esc(q)+'”. Try fewer words, or the artist\'s name.</p>';
+  if(q.length>=2&&!S.album){
+    if(S.mode==="albums")body=S.searching&&!S.albumResults.length?'<p class="hint">Searching…</p>':S.albumResults.length?'<p class="hint" style="margin-bottom:10px">'+S.albumResults.length+(S.albumResults.length===1?" album":" albums")+' found. Tap one to see its songs.</p>'+albumListHTML(S.albumResults):'<p class="hint">No albums match “'+esc(q)+'”. Try fewer words, or the artist\'s name.</p>';
+    else body=S.searching&&!S.results.length?'<p class="hint">Searching…</p>':S.results.length?'<p class="hint" style="margin-bottom:10px">'+count(S.results.length)+' found</p><ul class="cards">'+S.results.map(function(t){return lcardHTML(t,inList)}).join("")+'</ul>':'<p class="hint">No songs match “'+esc(q)+'”. Try fewer words, or the artist\'s name.</p>';
   }else if(S.album){var a=S.album;
-    body='<button class="btn ghost" type="button" id="albBack" style="margin:-6px 0 6px -10px;color:var(--accent)"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" aria-hidden="true"><path d="M15 18l-6-6 6-6"/></svg>All albums</button>'+
+    body='<button class="btn ghost" type="button" id="albBack" style="margin:-6px 0 6px -10px;color:var(--accent)"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" aria-hidden="true"><path d="M15 18l-6-6 6-6"/></svg>'+(q.length>=2?"Back to results":"All albums")+'</button>'+
       '<div class="albhead">'+artHTML(a.art,a.title)+'<div><h3 style="font-size:1.1rem">'+esc(a.title)+'</h3><p class="hint">'+esc(a.artist)+(a.year?" · "+a.year:"")+(S.albumTracks?" · "+count(S.albumTracks.length):"")+'</p></div></div>'+
       (S.albumTracks?'<ul class="cards">'+S.albumTracks.map(function(t){return lcardHTML(t,inList)}).join("")+'</ul>':'<p class="hint">Loading songs…</p>');
   }else if(!S.albumsLoaded){body='<p class="hint">Loading your music library…</p>'}
-  else{body=S.albums.length?'<ul class="albums">'+S.albums.map(function(a){return '<li><button type="button" data-al="'+esc(a.albumId)+'">'+artHTML(a.art,a.title)+'<span><b>'+esc(a.title)+'</b><span>'+esc(a.artist)+'</span></span></button></li>'}).join("")+'</ul>'+(S.albums.length<S.albumsTotal?'<button class="btn" type="button" id="moreAlb" style="width:100%;margin-top:14px">Show more albums</button>':""):'<p class="hint">No albums found in the music library.</p>'}
+  else{body=S.albums.length?albumListHTML(S.albums)+(S.albums.length<S.albumsTotal?'<button class="btn" type="button" id="moreAlb" style="width:100%;margin-top:14px">Show more albums</button>':""):'<p class="hint">No albums found in the music library.</p>'}
   L.innerHTML=BACK+tabsHTML()+'<h2 id="libH">Music library</h2><p class="hint">'+(wide()?"Drag a song onto the playlist, or tap +.":"Tap + to add a song to the end of the playlist.")+'</p>'+
     (S.libError?'<p class="hint" role="alert" style="color:var(--danger);margin-top:8px">'+esc(S.libError)+'</p>':"")+
-    '<div class="search"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg><label class="sr" for="lq">Search the music library</label><input class="field" id="lq" type="search" placeholder="Search songs, artists, albums" autocomplete="off" value="'+esc(S.query)+'"></div>'+body;
+    '<div class="search"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg><label class="sr" for="lq">Search the music library</label><input class="field" id="lq" type="search" placeholder="'+(S.mode==="albums"?"Search albums or artists":"Search songs or artists")+'" autocomplete="off" value="'+esc(S.query)+'"></div>'+
+    '<div class="modes" role="group" aria-label="Search for"><button type="button" data-mode="tracks" aria-pressed="'+(S.mode==="tracks")+'">Songs</button><button type="button" data-mode="albums" aria-pressed="'+(S.mode==="albums")+'">Albums</button></div>'+body;
   S.libError="";bindChrome(L);
-  var lq=$("#lq");lq.oninput=function(){S.query=lq.value;var pos=lq.selectionStart;clearTimeout(searchTimer);searchTimer=setTimeout(runSearch,250);if(S.query.trim().length<2){S.results=[];renderLib();var n=$("#lq");n.focus();n.setSelectionRange(pos,pos)}};
-  L.querySelectorAll("[data-al]").forEach(function(b){b.onclick=function(){var a=S.albums.find(function(x){return x.albumId===b.dataset.al});S.album=a;S.albumTracks=null;renderLib();$("#albBack").focus();
+  L.querySelectorAll("[data-mode]").forEach(function(b){b.onclick=function(){if(S.mode===b.dataset.mode)return;S.mode=b.dataset.mode;S.album=null;renderLib();if(S.query.trim().length>=2)runSearch();var m=L.querySelector('[data-mode="'+S.mode+'"]');m&&m.focus()}});
+  var lq=$("#lq");lq.oninput=function(){S.query=lq.value;S.album=null;var pos=lq.selectionStart;clearTimeout(searchTimer);searchTimer=setTimeout(runSearch,250);if(S.query.trim().length<2){S.results=[];S.albumResults=[];renderLib();var n=$("#lq");n.focus();n.setSelectionRange(pos,pos)}};
+  L.querySelectorAll("[data-al]").forEach(function(b){b.onclick=function(){var a=S.albums.concat(S.albumResults).find(function(x){return x.albumId===b.dataset.al});S.album=a;S.albumTracks=null;renderLib();$("#albBack").focus();
     api("GET","/api/library/albums/"+encodeURIComponent(a.albumId)+"/tracks").then(function(t){if(S.album!==a)return;S.albumTracks=t;renderLib()},function(e){if(S.album!==a)return;S.albumTracks=[];S.libError=e.message;renderLib()})}});
   var ab=$("#albBack");if(ab)ab.onclick=function(){var id=S.album.albumId;S.album=null;renderLib();var b=document.querySelector('[data-al="'+CSS.escape(id)+'"]');b&&b.focus()};
   var more=$("#moreAlb");if(more)more.onclick=function(){more.disabled=true;loadAlbums(S.albums.length)};
   L.querySelectorAll(".card").forEach(function(c){c.onpointerdown=pdown});
   L.querySelectorAll("[data-add]").forEach(function(b){b.onclick=function(){addAt(libTrack(b.dataset.add))}});
 }
-function libTrack(id){var list=(S.query.trim().length>=2?S.results:S.albumTracks)||[];return list.find(function(t){return t.trackId===id})}
+function libTrack(id){var list=(S.album?S.albumTracks:S.query.trim().length>=2?S.results:S.albumTracks)||[];return list.find(function(t){return t.trackId===id})}
+function albumListHTML(list){return '<ul class="albums">'+list.map(function(a){return '<li><button type="button" data-al="'+esc(a.albumId)+'">'+artHTML(a.art,a.title)+'<span><b>'+esc(a.title)+'</b><span>'+esc(a.artist)+'</span></span></button></li>'}).join("")+'</ul>'}
 function lcardHTML(t,inList){return '<li class="card" data-t="'+esc(t.trackId)+'">'+artHTML(t.art,t.album)+(inList[t.trackId]?'<span class="inlist">In playlist</span>':"")+'<span class="dur">'+mmss(t.durationMs)+'</span>'+
   '<span class="t"><b>'+esc(t.title)+'</b><span>'+esc(t.artist)+'</span></span>'+
   '<button class="add" type="button" data-add="'+esc(t.trackId)+'" aria-label="Add '+esc(t.title)+' to the end of the playlist"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></button></li>'}

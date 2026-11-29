@@ -37,6 +37,9 @@ function decode(value: string): string {
     return ENTITIES[code.toLowerCase()] ?? whole;
   });
 }
+/** Display text from Plex: the XML layer is decoded once by xmlAttributes; titles that were stored with literal entities
+ *  (e.g. "&#10084;&#65039; Tracks" typed into a playlist name) get one more pass so they never show as raw entity text. */
+export function cleanText(value: string): string { return decode(value); }
 /** Parses the attributes of one XML start tag into a map (exact, case-sensitive names). */
 export function xmlAttributes(attrs: string): Map<string, string> {
   const out = new Map<string, string>();
@@ -47,10 +50,10 @@ function elements(xml: string, tags: string[]): Map<string, string>[] {
   const re = new RegExp(`<(?:${tags.join("|")})\\b([^>]*?)\\/?>`, "g");
   return [...xml.matchAll(re)].map((m) => xmlAttributes(m[1]!));
 }
-const ART_PATH = /^\/library\/metadata\/\d+\/(?:thumb|art)(?:\/\d+)?$/;
+const ART_PATH = /^\/(?:library\/metadata\/\d+\/(?:thumb|art)(?:\/\d+)?|playlists\/\d+\/composite(?:\/\d+)?)$/;
 /** Only Plex library artwork paths may be proxied; anything else is refused. */
 export function isArtPath(path: string): boolean { return ART_PATH.test(path); }
-function artUrl(...candidates: Array<string | undefined>): string | undefined {
+export function artUrl(...candidates: Array<string | undefined>): string | undefined {
   const path = candidates.find((c): c is string => typeof c === "string" && isArtPath(c));
   return path ? `/art?path=${encodeURIComponent(path)}` : undefined;
 }
@@ -58,13 +61,13 @@ const num = (v: string | undefined): number | undefined => { const n = v === und
 
 export function parseTracks(xml: string): Track[] {
   return elements(xml, ["Track"]).flatMap((a) => {
-    const trackId = a.get("ratingKey"), title = a.get("title");
+    const trackId = a.get("ratingKey"), title = cleanText(a.get("title") ?? "");
     if (!trackId || !/^\d+$/.test(trackId) || !title) return [];
     const itemId = a.get("playlistItemID");
     const t: Track = {
       trackId, title,
-      artist: a.get("originalTitle") || a.get("grandparentTitle") || "Unknown artist",
-      album: a.get("parentTitle") || "",
+      artist: cleanText(a.get("originalTitle") || a.get("grandparentTitle") || "Unknown artist"),
+      album: cleanText(a.get("parentTitle") || ""),
       durationMs: num(a.get("duration")) ?? 0,
     };
     if (itemId) t.itemId = itemId;
@@ -75,9 +78,9 @@ export function parseTracks(xml: string): Track[] {
 }
 export function parseAlbums(xml: string): Album[] {
   return elements(xml, ["Directory", "Metadata"]).flatMap((a) => {
-    const albumId = a.get("ratingKey"), title = a.get("title");
+    const albumId = a.get("ratingKey"), title = cleanText(a.get("title") ?? "");
     if (!albumId || !/^\d+$/.test(albumId) || !title || (a.get("type") && a.get("type") !== "album")) return [];
-    const album: Album = { albumId, title, artist: a.get("parentTitle") || "Unknown artist" };
+    const album: Album = { albumId, title, artist: cleanText(a.get("parentTitle") || "Unknown artist") };
     const year = num(a.get("year")); if (year) album.year = year;
     const count = num(a.get("leafCount")); if (count !== undefined) album.trackCount = count;
     const art = artUrl(a.get("thumb")); if (art) album.art = art;
@@ -89,12 +92,19 @@ export function parseTotal(xml: string): number | undefined {
   return head ? num(xmlAttributes(head[1]!).get("totalSize")) : undefined;
 }
 
+// Plex files audiobooks and podcasts under "artist"-type sections too, so type alone isn't enough: skip sections
+// whose title or agent says book/podcast, and prefer one actually titled Music.
+const NOT_MUSIC = /audio\s*-?books?|\bbooks?\b|audible|audnexus|podcast|spoken/i;
+export function pickMusicSection(sections: Array<Map<string, string>>): Map<string, string> | undefined {
+  const music = sections.filter((x) => ["artist", "music"].includes((x.get("type") ?? "").toLowerCase()) && !NOT_MUSIC.test(`${x.get("title") ?? ""} ${x.get("agent") ?? ""}`));
+  return music.find((x) => /music/i.test(x.get("title") ?? "")) ?? music[0];
+}
 async function musicSection<S extends UiSession>(deps: LibraryDeps<S>, session: S): Promise<{ serverId: string; sectionId: string }> {
   const identity = xmlAttributes(/<MediaContainer\b([^>]*)>/.exec(await deps.bodyOrError(await deps.plex(session, "/identity")))?.[1] ?? "");
   const serverId = identity.get("machineIdentifier");
   if (!serverId) throw new Error("Plex server identity is unavailable");
   const sections = elements(await deps.bodyOrError(await deps.plex(session, "/library/sections")), ["Directory"]);
-  const music = sections.find((s) => (s.get("type") ?? "").toLowerCase() === "artist");
+  const music = pickMusicSection(sections);
   const key = music?.get("key")?.replace(/^\/library\/sections\//, "");
   if (!key || !/^[\w-]+$/.test(key)) throw new Error("No music library was found on this Plex server");
   return { serverId, sectionId: key };
@@ -185,14 +195,15 @@ export function registerLibraryRoutes<S extends UiSession>(app: FastifyInstance,
     catch (error) { return deps.sendPlexError(reply, error, req); }
   });
 
-  app.get<{ Querystring: { q?: string } }>("/api/library/search", async (req, reply) => {
+  // kind=albums answers with albums (so one can be opened and its songs added); anything else answers with songs.
+  app.get<{ Querystring: { q?: string; kind?: string } }>("/api/library/search", async (req, reply) => {
     const s = await deps.requireSession(req, reply); if (!s) return;
     const q = (req.query.q ?? "").trim().slice(0, 100);
     if (q.length < 2) return [];
     try {
       const { sectionId } = await musicSection(deps, s);
       const xml = await deps.bodyOrError(await deps.plex(s, `/hubs/search?query=${encodeURIComponent(q)}&sectionId=${encodeURIComponent(sectionId)}&limit=40`));
-      return parseTracks(xml);
+      return req.query.kind === "albums" ? parseAlbums(xml) : parseTracks(xml);
     } catch (error) { return deps.sendPlexError(reply, error, req); }
   });
 

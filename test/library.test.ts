@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 import Fastify, { type FastifyReply, type FastifyRequest } from "fastify";
-import { isArtPath, parseAlbums, parseTracks, registerLibraryRoutes, type UiSession } from "../src/library.js";
+import { isArtPath, pickMusicSection, xmlAttributes, parseAlbums, parseTracks, registerLibraryRoutes, type UiSession } from "../src/library.js";
 import { renderMainPage } from "../src/ui/main-page.js";
 import { MockPlexServer } from "./mock-plex.js";
 
@@ -159,5 +159,23 @@ describe("main page", () => {
     expect(html).not.toContain("</script><img");
     expect(html).toContain("Road &lt;/script&gt;&lt;img src=x&gt; Trip");
     expect(html).toContain('data-mode="dark"');
+  });
+});
+
+describe("music section and album search", () => {
+  const sections = (xml: string) => [...xml.matchAll(/<Directory\b([^>]*?)\/>/g)].map((m) => xmlAttributes(m[1]!));
+  it("skips audiobook and podcast sections that Plex also types as artist", () => {
+    const list = sections('<Directory key="3" type="artist" title="Audiobooks" agent="tv.plex.agents.music"/><Directory key="5" type="artist" title="Podcasts"/><Directory key="9" type="artist" title="Tunes"/><Directory key="2" type="movie" title="Films"/>');
+    expect(pickMusicSection(list)?.get("key")).toBe("9");
+    expect(pickMusicSection(sections('<Directory key="3" type="artist" title="Books" agent="com.plexapp.agents.audnexus"/><Directory key="8" type="artist" title="Music"/>'))?.get("key")).toBe("8");
+    expect(pickMusicSection(sections('<Directory key="3" type="artist" title="Audio Books"/>'))).toBeUndefined();
+  });
+  it("searches albums when asked, and songs otherwise", async () => {
+    const { app, h } = await fixture();
+    const albums = (await app.inject({ method: "GET", url: "/api/library/search?q=synth&kind=albums", headers: h })).json() as Array<{ albumId: string; title: string }>;
+    expect(albums).toEqual([{ albumId: "900", title: "Synthetic Album", artist: "Unknown artist" }]);
+    const songs = (await app.inject({ method: "GET", url: "/api/library/search?q=synth", headers: h })).json() as Array<{ trackId: string }>;
+    expect(songs.map((t) => t.trackId)).toEqual(["501"]);
+    await app.close();
   });
 });

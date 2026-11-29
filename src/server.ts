@@ -4,7 +4,7 @@ import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import type { Writable } from "node:stream";
 import { DatabaseSync } from "node:sqlite";
-import { registerLibraryRoutes } from "./library.js";
+import { artUrl, cleanText, parseTracks, pickMusicSection, registerLibraryRoutes, xmlAttributes } from "./library.js";
 import { renderMainPage } from "./ui/main-page.js";
 
 const COOKIE = "plex_session";
@@ -207,14 +207,15 @@ function profileList(body: string): UserProfile[] {
   });
 }
 function playlistList(xml: string): PlaylistRecord[] {
-  return [...xml.matchAll(/<Playlist\b([^>]*)\/?>/gi)].flatMap((match) => {
-    const attrs = match[1]!, id = attribute(attrs, "ratingKey"), title = attribute(attrs, "title");
+  return [...xml.matchAll(/<Playlist\b([^>]*?)\/?>/gi)].flatMap((match) => {
+    const a = xmlAttributes(match[1]!), id = a.get("ratingKey"), title = cleanText(a.get("title") ?? "");
     if (!id || !title) return [];
-    return [{ id, title, ownerId: attribute(attrs, "userId"), type: attribute(attrs, "playlistType"), smart: attribute(attrs, "smart") === "1" }];
+    const art = artUrl(a.get("composite"));
+    return [{ id, title, ownerId: a.get("userId"), type: a.get("playlistType"), smart: a.get("smart") === "1", ...(art ? { art } : {}) }];
   });
 }
-type PlaylistRecord = { id: string; title: string; ownerId: string | undefined; type: string | undefined; smart: boolean };
-const publicPlaylist = ({ id, title, smart }: PlaylistRecord) => ({ id, title, smart });
+type PlaylistRecord = { id: string; title: string; ownerId: string | undefined; type: string | undefined; smart: boolean; art?: string };
+const publicPlaylist = ({ id, title, smart, art }: PlaylistRecord) => ({ id, title, smart, ...(art ? { art } : {}) });
 const SMART_MESSAGE = "Smart playlists can't be edited here.";
 function escapeHtml(value: string): string {
   return value.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
@@ -491,9 +492,8 @@ export function buildApp(options: AppOptions = {}): FastifyInstance {
     if (!serverId) throw new Error("Plex server identity is unavailable");
     const sectionsResponse = await authedPlex(session, "/library/sections");
     const xml = await bodyOrError(sectionsResponse);
-    const section = [...xml.matchAll(/<Directory\b([^>]*)\/?>/gi)].map((match) => match[1]!)
-      .find((attrs) => ["artist", "music"].includes((attribute(attrs, "type") ?? "").toLowerCase()));
-    const key = section ? attribute(section, "key") : undefined;
+    const section = pickMusicSection([...xml.matchAll(/<Directory\b([^>]*?)\/?>/gi)].map((match) => xmlAttributes(match[1]!)));
+    const key = section?.get("key");
     if (!key) throw new Error("No music library was found on this Plex server");
     return `server://${serverId}/com.plexapp.plugins.library${key}`;
   }
@@ -618,7 +618,7 @@ export function buildApp(options: AppOptions = {}): FastifyInstance {
     if (!session.profileId) return reply.code(302).redirect("/profiles");
     try {
       const playlists = await sessionPlaylists(session);
-      return reply.type("text/html").send(renderMainPage({ csrf: session.csrf, profileId: session.profileId, playlists: playlists.map(({ id, title }) => ({ id, title })) }));
+      return reply.type("text/html").send(renderMainPage({ csrf: session.csrf, profileId: session.profileId, playlists: playlists.map(({ id, title, smart, art }) => ({ id, title, smart, ...(art ? { art } : {}) })) }));
     } catch (error) { return sendPlexError(reply, error, session, "/auth/start"); }
   });
   app.get("/playlists", async (req, reply) => {
@@ -640,6 +640,42 @@ export function buildApp(options: AppOptions = {}): FastifyInstance {
       const uri = await musicPlaylistUri(session);
       const response = await authedPlex(session, `/playlists?type=audio&title=${encodeURIComponent(title)}&smart=0&uri=${encodeURIComponent(uri)}`, "POST");
       return reply.code(201).send(playlistList(await bodyOrError(response)).map(publicPlaylist));
+    } catch (error) { return sendPlexError(reply, error, session); }
+  });
+  // Copy every song of one of the profile's playlists (smart ones included) onto the end of another dumb playlist,
+  // or into a new playlist. Plex takes comma-separated ratingKeys in one item uri, so songs go in batches.
+  app.post<{ Params: { id: string }; Body: { targetId?: unknown; title?: unknown } }>("/api/playlists/:id/copy", async (req, reply) => {
+    const session = await requireCsrf(req, reply); if (!session) return;
+    const { targetId, title } = req.body ?? {};
+    const newTitle = typeof title === "string" ? title.trim().slice(0, 80) : "";
+    if ((typeof targetId === "string") === (newTitle !== "")) return reply.code(400).send({ error: "Choose a playlist to copy into, or name a new one." });
+    if (targetId !== undefined && (typeof targetId !== "string" || !/^\d+$/.test(targetId))) return reply.code(400).send({ error: "Choose a playlist to copy into, or name a new one." });
+    try {
+      const source = /^\d+$/.test(req.params.id) ? await ownPlaylist(session, req.params.id) : undefined;
+      if (!source) return reply.code(404).send({ error: "Playlist not found" });
+      let target: PlaylistRecord | undefined;
+      if (typeof targetId === "string") {
+        if (targetId === req.params.id) return reply.code(400).send({ error: "Pick a different playlist to copy into." });
+        target = await ownPlaylist(session, targetId);
+        if (!target) return reply.code(404).send({ error: "Playlist not found" });
+        if (target.smart) return reply.code(400).send({ error: SMART_MESSAGE });
+      }
+      const tracks = parseTracks(await bodyOrError(await authedPlex(session, `/playlists/${encodeURIComponent(source.id)}/items`)));
+      const sectionUri = await musicPlaylistUri(session);
+      const itemBase = `${/^server:\/\/[^/]+\/com\.plexapp\.plugins\.library/.exec(sectionUri)?.[0] ?? ""}/library/metadata/`;
+      const batches: string[][] = [];
+      for (let i = 0; i < tracks.length; i += 50) batches.push(tracks.slice(i, i + 50).map((t) => t.trackId));
+      const uriFor = (ids: string[]): string => `${itemBase}${ids.join(",")}`;
+      let created = false;
+      if (!target) {
+        const first = batches.shift();
+        const made = await bodyOrError(await authedPlex(session, `/playlists?type=audio&title=${encodeURIComponent(newTitle)}&smart=0&uri=${encodeURIComponent(first ? uriFor(first) : sectionUri)}`, "POST"));
+        target = playlistList(made)[0];
+        if (!target) throw new Error("Plex did not return the new playlist");
+        created = true;
+      }
+      for (const ids of batches) await bodyOrError(await authedPlex(session, `/playlists/${encodeURIComponent(target.id)}/items?uri=${encodeURIComponent(uriFor(ids))}`, "PUT"));
+      return reply.code(created ? 201 : 200).send({ playlist: publicPlaylist(target), copied: tracks.length, created });
     } catch (error) { return sendPlexError(reply, error, session); }
   });
   app.post<{ Params: { id: string }; Body: { trackUri?: string } }>("/playlists/:id/tracks", async (req, reply) => {
